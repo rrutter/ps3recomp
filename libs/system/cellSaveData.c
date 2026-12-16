@@ -6,6 +6,7 @@
  */
 
 #include "../../runtime/memory/vm_watch_hooks.h"
+#include "../../runtime/memory/vm_watch_io.h"
 #include "cellSaveData.h"
 #include "ps3_psf.h"
 #include "ps3emu/guest_call.h"
@@ -715,7 +716,7 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
         size_t read_size = (size_t)set->fileSize;
         if (read_size > set->fileBufSize) read_size = set->fileBufSize;
         vm_note_host_write(set->fileBuf, read_size);   /* a guest buffer: kernel write */
-        size_t got = fread(set->fileBuf, 1, read_size, fp);
+        size_t got = vm_watch_fread(set->fileBuf, read_size, fp);
         int failed = ferror(fp);
         if (fclose(fp) != 0) failed = 1;
         return failed ? CELL_SAVEDATA_ERROR_ACCESS_ERROR : (s32)got;

@@ -37,7 +37,11 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
  * Backend selection
  * -----------------------------------------------------------------------*/
 
-#if defined(PS3RECOMP_AUDIO_USE_SDL2)
+#if defined(PS3RECOMP_NULL_HOST_IO)
+  /* no host audio backend: the mixer runs, nothing is played */
+  #define AUDIO_BACKEND_SDL2    0
+  #define AUDIO_BACKEND_WASAPI  0
+#elif defined(PS3RECOMP_AUDIO_USE_SDL2)
   #define AUDIO_BACKEND_SDL2    1
   #define AUDIO_BACKEND_WASAPI  0
 #elif defined(_WIN32)
@@ -147,9 +151,7 @@ static u64            s_audio_start_us = 0;
 
 /* Mixing thread */
 static unsigned long long g_audio_dropped;   /* frames the device had no room for */
-#ifdef _WIN32
 static unsigned g_audio_holes[CELL_AUDIO_PORT_MAX];   /* AUDIO_RATE: empty blocks right after a block with sound */
-#endif
 static volatile int  s_mix_thread_running = 0;
 static thread_t      s_mix_thread;
 #ifndef _WIN32
@@ -159,6 +161,104 @@ static thread_t      s_mix_thread;
 static int           s_mix_thread_live = 0;
 #endif
 static mutex_t       s_audio_mutex;
+
+/* ---------------------------------------------------------------------------
+ * AUDIO_POLL_THREAD=<thread name prefix>: the guest thread that polls the
+ * port's read index with a sleep in between (sys_timer_usleep, sys_timer.c).
+ *
+ * A guest audio engine without a notify queue (FMOD Ex's polled output) reads
+ * the read index, mixes every block the port has consumed since its last look,
+ * sleeps a fixed few milliseconds and looks again. On a PS3 its mix takes a
+ * fraction of a block. Where the mix takes most of a block, that sleep comes
+ * on top of every pass: Heavenly Sword on the PS5 mixes a block in 5-6 ms of
+ * the 5.33 it has, sleeps 3 ms, finds itself two or three blocks behind, and
+ * so on until it is a whole ring behind (eight blocks, a 37 ms dropout).
+ *
+ * With the variable set, that thread's sleeps follow the port instead of the
+ * clock: a sleep returns at once when a block was consumed since the thread's
+ * last sleep returned (it is behind: look again now), and otherwise ends with
+ * the next block, or after the time asked for if no block comes. The thread
+ * still only ever looks and mixes; what it mixes is the same.
+ * AUDIO_RATE=1 adds an [audio-poll] line to the [audio-rate] report; =0 is off.
+ * -----------------------------------------------------------------------*/
+static uint64_t s_poll_seq;        /* blocks consumed (s_poll_lock) */
+static int      s_poll_waiters;    /* threads inside audio_poll_sleep's wait (s_poll_lock) */
+static unsigned s_poll_n_once, s_poll_n_block, s_poll_n_timeout;   /* AUDIO_RATE counts (s_poll_lock) */
+#ifdef _WIN32
+static SRWLOCK            s_poll_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE s_poll_cv = CONDITION_VARIABLE_INIT;
+#define poll_lock()   AcquireSRWLockExclusive(&s_poll_lock)
+#define poll_unlock() ReleaseSRWLockExclusive(&s_poll_lock)
+#else
+static pthread_mutex_t s_poll_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  s_poll_cv = PTHREAD_COND_INITIALIZER;
+#define poll_lock()   pthread_mutex_lock(&s_poll_lock)
+#define poll_unlock() pthread_mutex_unlock(&s_poll_lock)
+#endif
+extern int (*g_usleep_audio_poll)(uint64_t usec);   /* sys_timer.c */
+
+/* The mix thread, after each block it consumed. */
+static void audio_poll_tick(void)
+{
+    if (!g_usleep_audio_poll) return;
+    poll_lock();
+    s_poll_seq++;
+    const int waiters = s_poll_waiters;
+    static int rate_on = -1;
+    if (rate_on < 0) rate_on = getenv("AUDIO_RATE") ? 1 : 0;
+    if (rate_on && s_poll_seq % 938 == 0) {   /* ~5 s of blocks */
+        fprintf(stderr, "[audio-poll] sleeps of the poll thread: %u ended at once (it was behind), %u with the next block, %u timed out%c",
+                s_poll_n_once, s_poll_n_block, s_poll_n_timeout, 10);
+        s_poll_n_once = s_poll_n_block = s_poll_n_timeout = 0;
+    }
+    poll_unlock();
+    if (waiters) {
+#ifdef _WIN32
+        WakeAllConditionVariable(&s_poll_cv);
+#else
+        pthread_cond_broadcast(&s_poll_cv);
+#endif
+    }
+}
+
+/* sys_timer_usleep of the AUDIO_POLL_THREAD thread. */
+static int audio_poll_sleep(uint64_t usec)
+{
+    static _Thread_local uint64_t t_seen;   /* s_poll_seq when this thread's last sleep returned */
+    poll_lock();
+    if (s_poll_seq != t_seen) {             /* a block went by while it worked */
+        t_seen = s_poll_seq;
+        s_poll_n_once++;
+        poll_unlock();
+        return 1;
+    }
+    s_poll_waiters++;
+#ifdef _WIN32
+    { LARGE_INTEGER qf, q0, q;
+      QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
+      const LONGLONG span = (LONGLONG)(usec * (uint64_t)qf.QuadPart / 1000000u);
+      while (s_poll_seq == t_seen) {
+          QueryPerformanceCounter(&q);
+          const LONGLONG left = span - (q.QuadPart - q0.QuadPart);
+          if (left <= 0) break;
+          SleepConditionVariableSRW(&s_poll_cv, &s_poll_lock, (DWORD)(left * 1000 / qf.QuadPart) + 1, 0);
+      } }
+#else
+    { struct timespec ts;
+      clock_gettime(CLOCK_REALTIME, &ts);
+      ts.tv_sec  += (time_t)(usec / 1000000);
+      ts.tv_nsec += (long)((usec % 1000000) * 1000);
+      if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+      while (s_poll_seq == t_seen)
+          if (pthread_cond_timedwait(&s_poll_cv, &s_poll_lock, &ts) == ETIMEDOUT) break; }
+#endif
+    s_poll_waiters--;
+    const int woke = s_poll_seq != t_seen;
+    t_seen = s_poll_seq;
+    if (woke) s_poll_n_block++; else s_poll_n_timeout++;
+    poll_unlock();
+    return woke;
+}
 
 /* Output mix buffer (stereo, one block worth) */
 static float s_mix_buffer[CELL_AUDIO_BLOCK_SAMPLES * 2];
@@ -233,6 +333,69 @@ static u32 audio_backend_queued_samples(void)
 }
 
 #endif /* AUDIO_BACKEND_SDL2 */
+
+#if !AUDIO_BACKEND_SDL2 && !AUDIO_BACKEND_WASAPI
+/* No host audio device (PS3RECOMP_NULL_HOST_IO). Unless a host program pulls
+ * the sound (ps3emu/host_io.h), room() reports no device, so the mix thread
+ * paces itself on the clock (audio_pace_decide) and the blocks go nowhere.
+ * With a host pulling: a single-producer/single-consumer ring of S16 stereo
+ * frames, eight blocks deep; the mixer keeps it four blocks ahead, as with a
+ * real device, and the host's pulls pace it. */
+#include "ps3emu/host_io.h"
+#define HOST_RING_FRAMES (CELL_AUDIO_BLOCK_SAMPLES * 8)
+static int16_t s_host_ring[HOST_RING_FRAMES * 2];
+static volatile u32 s_host_head, s_host_tail;   /* frames written / read, free-running */
+static volatile int s_host_on;
+static unsigned s_host_short;   /* frames the host pulled and found missing (zero-filled) */
+void ps3recomp_host_audio_enable(int on) { __atomic_store_n(&s_host_on, on ? 1 : 0, __ATOMIC_RELEASE); }
+int ps3recomp_host_audio_pull(int16_t* frames, int count)
+{
+    const u32 head = __atomic_load_n(&s_host_head, __ATOMIC_ACQUIRE);
+    u32 tail = s_host_tail;
+    int n = 0;
+    for (; n < count && tail != head; n++, tail++) {
+        const u32 at = (tail % HOST_RING_FRAMES) * 2u;
+        frames[n * 2] = s_host_ring[at]; frames[n * 2 + 1] = s_host_ring[at + 1];
+    }
+    __atomic_store_n(&s_host_tail, tail, __ATOMIC_RELEASE);
+    for (int k = n; k < count; k++) frames[k * 2] = frames[k * 2 + 1] = 0;
+    if (n < count) __atomic_fetch_add(&s_host_short, (unsigned)(count - n), __ATOMIC_RELAXED);
+    return n;
+}
+static int audio_backend_init(void) { return 0; }
+/* cellAudioQuit, which a title may follow with another cellAudioInit (Heavenly
+ * Sword does, twice): the ring is emptied, the host's pull stays on -- it was
+ * switched off here once, and the PS5 build had no sound after the first Quit. */
+static void audio_backend_shutdown(void) { __atomic_store_n(&s_host_tail, s_host_head, __ATOMIC_RELEASE); }
+static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
+{
+    if (!__atomic_load_n(&s_host_on, __ATOMIC_ACQUIRE)) return;
+    u32 head = s_host_head;
+    const u32 tail = __atomic_load_n(&s_host_tail, __ATOMIC_ACQUIRE);
+    for (u32 i = 0; i < num_samples && head - tail < HOST_RING_FRAMES; i++, head++) {
+        const u32 at = (head % HOST_RING_FRAMES) * 2u;
+        for (int c = 0; c < 2; c++) {
+            float v = stereo_samples[i * 2 + c] * 32767.0f;
+            if (v > 32767.0f) v = 32767.0f;
+            if (v < -32768.0f) v = -32768.0f;
+            s_host_ring[at + c] = (int16_t)v;
+        }
+    }
+    __atomic_store_n(&s_host_head, head, __ATOMIC_RELEASE);
+}
+static int audio_backend_room(void)
+{
+    if (!__atomic_load_n(&s_host_on, __ATOMIC_ACQUIRE)) return -1;
+    const u32 used = s_host_head - __atomic_load_n(&s_host_tail, __ATOMIC_ACQUIRE);
+    return used < CELL_AUDIO_BLOCK_SAMPLES * 4 ? CELL_AUDIO_BLOCK_SAMPLES : 0;
+}
+static void audio_backend_wait(void) { struct timespec ts = { 0, 1000000l }; nanosleep(&ts, NULL); }
+static u32 audio_backend_queued_samples(void)
+{
+    if (!__atomic_load_n(&s_host_on, __ATOMIC_ACQUIRE)) return 0;
+    return s_host_head - __atomic_load_n(&s_host_tail, __ATOMIC_ACQUIRE);
+}
+#endif
 
 #if AUDIO_BACKEND_WASAPI
 
@@ -497,7 +660,7 @@ static void audio_mix_one_block(void)
                         p, (unsigned long long)port->read_index, block_idx, map);
             } } }
 
-#ifdef _WIN32   /* reported by the Windows mix thread's AUDIO_RATE */
+/* reported by the mix thread's AUDIO_RATE (Windows and POSIX) */
         /* AUDIO_RATE: a block with nothing in it right after one with sound is a hole, the guest's audio engine late
          * with it (what the mix then plays is a click or a gap, whatever the device does). */
         { static int hole_on = -1; static u32 prev_nz[CELL_AUDIO_PORT_MAX];
@@ -506,7 +669,6 @@ static void audio_mix_one_block(void)
             for (u32 s2 = 0; s2 < CELL_AUDIO_BLOCK_SAMPLES * nch; s2 += 2) if (src[s2] != 0.0f) { nz = 1; break; }
             if (!nz && prev_nz[p]) g_audio_holes[p]++;
             prev_nz[p] = nz; } }
-#endif
 
         for (u32 s = 0; s < CELL_AUDIO_BLOCK_SAMPLES; s++) {
             float left, right;
@@ -646,6 +808,7 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
         blocks++;
         /* Mix and submit one block */
         audio_mix_one_block();
+        audio_poll_tick();
         /* AUDIO_PEAK=1: report the mixed block's peak amplitude periodically so
          * "is any port producing sound" is answerable (LBP Bink movie audio). */
         { static int _ap = -1; if (_ap < 0) _ap = getenv("AUDIO_PEAK") ? 1 : 0;
@@ -683,6 +846,7 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
 static void* audio_mix_thread_func(void* arg)
 {
     (void)arg;
+    ps3_thread_name("audio mix");   /* the PS5 title raises audio threads' priority by name */
     printf("[cellAudio] Mixing thread started\n");
 
     /* One block per guest audio period on the monotonic clock, the device's
@@ -730,9 +894,32 @@ static void* audio_mix_thread_func(void* arg)
         if (dec.action == AUDIO_PACE_ACTION_SKIP) continue;   /* the queue is at HI */
 
         audio_mix_one_block();
+        audio_poll_tick();
         audio_dump_mix();
         audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
         audio_notify_event_queues();
+        /* AUDIO_RATE=1: blocks mixed per second, how many were silent, the
+         * holes (a block with nothing in it right after one with sound: the
+         * guest's audio engine late with it) and, with a host pulling, the
+         * frames it found missing. */
+        { static int on = -1; if (on < 0) on = getenv("AUDIO_RATE") ? 1 : 0;
+          if (on) { static uint64_t t0; static unsigned n, z;
+            n++;
+            { int nz = 0; for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) if (s_mix_buffer[i] != 0.0f) { nz = 1; break; }
+              if (!nz) z++; }
+            if (!t0) t0 = now_ns;
+            if (now_ns - t0 >= 5ull * ns_per_second) {
+#if !AUDIO_BACKEND_SDL2 && !AUDIO_BACKEND_WASAPI
+                const unsigned short_frames = __atomic_exchange_n(&s_host_short, 0u, __ATOMIC_RELAXED);
+#else
+                const unsigned short_frames = 0;
+#endif
+                fprintf(stderr, "[audio-rate] %.1f blocks/s (real time 187.5), silent %.1f%%, holes %u+%u, host short %u frames\n",
+                        n * 1e9 / (double)(now_ns - t0), n ? 100.0 * z / n : 0.0,
+                        g_audio_holes[0], g_audio_holes[1], short_frames);
+                g_audio_holes[0] = g_audio_holes[1] = 0;
+                n = z = 0; t0 = now_ns;
+            } } }
         /* AUDIO_PEAK=1: the loudest sample of every second of mixed output (187.5 blocks of 256). */
         { static int pk_on = -1; if (pk_on < 0) pk_on = getenv("AUDIO_PEAK") ? 1 : 0;
           if (pk_on) {
@@ -749,6 +936,8 @@ static void* audio_mix_thread_func(void* arg)
 static int audio_start_mix_thread(void)
 {
     s_mix_thread_running = 1;
+    { const char* e = getenv("AUDIO_POLL_THREAD");
+      if (e && *e && strcmp(e, "0")) g_usleep_audio_poll = audio_poll_sleep; }   /* =0: off */
 
 #ifdef _WIN32
     s_mix_thread = (HANDLE)_beginthreadex(NULL, 0, audio_mix_thread_func,

@@ -129,6 +129,7 @@ s32 cellSslGetRandomNumber(u8* buf, u32 size)
     if (fd >= 0) {
         vm_note_host_write(buf, size);   /* a guest buffer: kernel write */
         read(fd, buf, size);
+        vm_note_host_write(buf, size);   /* and now that it is made (vm_swatch.h) */
         close(fd);
     } else {
         for (u32 i = 0; i < size; i++)

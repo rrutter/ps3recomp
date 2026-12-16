@@ -382,14 +382,14 @@ s32 _sys_strncmp(const char* s1, const char* s2, u32 size)
 void* _sys_memset(void* dst, s32 val, u32 size)
 {
     void* d = yz_g2h(dst);
-    if (d) memset(d, val, size);
+    if (d) { memset(d, val, size); vm_note_host_write(d, size); }   /* a write no table sees (vm_swatch.h) */
     return dst;
 }
 
 void* _sys_memcpy(void* dst, const void* src, u32 size)
 {
     void* d = yz_g2h(dst); const void* s = yz_g2h(src);
-    if (d && s) memcpy(d, s, size);
+    if (d && s) { memcpy(d, s, size); vm_note_host_write(d, size); }   /* a write no table sees (vm_swatch.h) */
     return dst;
 }
 
@@ -1276,6 +1276,7 @@ s32 sys_get_random_number(void* buf, u64 size)
     if (f) {
         vm_note_host_write(buf, (size_t)size);   /* kernel write into guest memory */
         fread(buf, 1, (size_t)size, f);
+        vm_note_host_write(buf, (size_t)size);   /* and now that it is made (vm_swatch.h) */
         fclose(f);
     } else {
         u8* p = (u8*)buf;

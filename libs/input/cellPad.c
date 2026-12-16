@@ -5,7 +5,9 @@
  *
  * Backend selection:
  *   - Windows default: XInput, loaded at run time from System32 (XInput1_4.dll,
- *     XInput1_3.dll, XInput9_1_0.dll); no XInput DLL means no pads
+ *     XInput1_3.dll, XInput9_1_0.dll); no XInput DLL means no XInput pads.
+ *     A DualSense / DualShock 4 (Bluetooth or USB) is read as raw HID and
+ *     serves port 0 when no XInput pad is there (pad_poll_dualsense).
  *   - Everywhere else / if PS3RECOMP_PAD_USE_SDL2 is defined: SDL2 GameController
  *
  * Define PS3RECOMP_PAD_USE_SDL2 to force SDL2 backend on Windows.
@@ -38,7 +40,11 @@ static double pad_clock(unsigned long long t0_ms)
  * Backend selection
  * -----------------------------------------------------------------------*/
 
-#if defined(PS3RECOMP_PAD_USE_SDL2)
+#if defined(PS3RECOMP_NULL_HOST_IO)
+  /* no host pad backend (a console build brings its own, or none yet) */
+  #define PAD_BACKEND_SDL2  0
+  #define PAD_BACKEND_XINPUT 0
+#elif defined(PS3RECOMP_PAD_USE_SDL2)
   #define PAD_BACKEND_SDL2  1
   #define PAD_BACKEND_XINPUT 0
 #elif defined(_WIN32)
@@ -91,6 +97,10 @@ typedef struct {
     u8   press_square;
     u8   press_l1;
     u8   press_r1;
+    /* SIXAXIS sensors in the PS3's 10-bit form (accel X Y Z, gyro yaw;
+     * 512 = still, about 113 per g), from a pad that reports motion */
+    int  has_motion;
+    u16  sensor[4];
 } PadHostState;
 
 static int           s_pad_initialized = 0;
@@ -301,6 +311,65 @@ static int pad_key_down(int key)
 #define PADKEY_TAB SDL_SCANCODE_TAB
 #endif
 
+#if !PAD_BACKEND_XINPUT && !PAD_BACKEND_SDL2
+/* No host pad backend (PS3RECOMP_NULL_HOST_IO): no keyboard, no window focus;
+ * port 0 reads as a connected pad with nothing pressed. */
+static int pad_host_window_focused(void) { return 0; }
+static int pad_key_down(int key) { (void)key; return 0; }
+#define PADKEY_UP 0
+#define PADKEY_DOWN 0
+#define PADKEY_LEFT 0
+#define PADKEY_RIGHT 0
+#define PADKEY_Z 0
+#define PADKEY_X 0
+#define PADKEY_A 0
+#define PADKEY_S 0
+#define PADKEY_Q 0
+#define PADKEY_W 0
+#define PADKEY_1 0
+#define PADKEY_2 0
+#define PADKEY_RETURN 0
+#define PADKEY_TAB 0
+static void pad_init_backend(void) {}
+static void pad_shutdown_backend(void) {}
+#endif
+
+/* ps3emu/host_io.h: a host program's pad (the PS5 title's), polled with the
+ * game's own poll. Only consulted by a build with no backend of its own. */
+#include "ps3emu/host_io.h"
+void (*ps3recomp_host_pad_poll)(int port, ps3recomp_host_pad* out);
+#if !PAD_BACKEND_XINPUT && !PAD_BACKEND_SDL2
+static void pad_poll_host_program(void)
+{
+    if (!ps3recomp_host_pad_poll) return;
+    for (int i = 0; i < PAD_MAX_HOST_PORTS && i < PS3RECOMP_HOST_PAD_PORTS; i++) {
+        ps3recomp_host_pad p;
+        memset(&p, 0, sizeof p);
+        p.lx = p.ly = p.rx = p.ry = 128;
+        ps3recomp_host_pad_poll(i, &p);
+        PadHostState* hs = &s_host_state[i];
+        hs->connected = p.connected;
+        if (!p.connected) continue;
+        const u16 b = p.buttons;
+        hs->buttons = b;
+        hs->analog_lx = p.lx; hs->analog_ly = p.ly; hs->analog_rx = p.rx; hs->analog_ry = p.ry;
+        hs->trigger_l2 = p.l2; hs->trigger_r2 = p.r2;
+        hs->press_right = (b & CELL_PAD_CTRL_RIGHT) ? 255 : 0;
+        hs->press_left = (b & CELL_PAD_CTRL_LEFT) ? 255 : 0;
+        hs->press_up = (b & CELL_PAD_CTRL_UP) ? 255 : 0;
+        hs->press_down = (b & CELL_PAD_CTRL_DOWN) ? 255 : 0;
+        hs->press_triangle = (b & CELL_PAD_CTRL_TRIANGLE) ? 255 : 0;
+        hs->press_circle = (b & CELL_PAD_CTRL_CIRCLE) ? 255 : 0;
+        hs->press_cross = (b & CELL_PAD_CTRL_CROSS) ? 255 : 0;
+        hs->press_square = (b & CELL_PAD_CTRL_SQUARE) ? 255 : 0;
+        hs->press_l1 = (b & CELL_PAD_CTRL_L1) ? 255 : 0;
+        hs->press_r1 = (b & CELL_PAD_CTRL_R1) ? 255 : 0;
+        hs->has_motion = p.has_motion;
+        for (int k = 0; k < 4; k++) hs->sensor[k] = p.sensor[k];
+    }
+}
+#endif
+
 static void pad_poll_keyboard(void)
 {
     static int off = -1;
@@ -498,6 +567,277 @@ static void pad_init_backend(void)
 static void pad_shutdown_backend(void)
 {
     /* XInput needs no explicit shutdown */
+}
+
+/* ---------------------------------------------------------------------------
+ * DualSense / DualShock 4 over Bluetooth or USB (raw HID, Windows)
+ *
+ * Neither is an XInput device: without Steam Input or DS4Windows in between,
+ * a paired DualSense was invisible to the XInput backend. This reads the
+ * controller's HID input reports directly, so it is a PS3-layout pad with no
+ * remapping and no third-party driver. A reader thread blocks in ReadFile
+ * and keeps the newest report; the poll converts it. It serves port 0 when no
+ * XInput pad is there. hid.dll and setupapi.dll are loaded at run time (the
+ * same rule as XInput: no import of a DLL a stock install might lack).
+ *
+ * Report layouts (sticks 0..255 with up/left = 0, as on the PS3):
+ *   DualSense USB 0x01 (64 bytes)     LX LY RX RY L2 R2 seq B0 B1 B2 at 1..10
+ *   DualSense BT  0x31 (78 bytes)     the same, one byte later (2..11)
+ *   DualSense BT  0x01 (simple mode)  LX LY RX RY B0 B1 B2 L2 R2 at 1..9
+ *   DualShock 4 USB 0x01 / BT 0x11    LX LY RX RY B0 B1 B2 L2 R2 at 1.. / 3..
+ * B0: hat (0 = up, clockwise, 8 = none) | square 0x10 cross 0x20 circle 0x40
+ * triangle 0x80; B1: L1 R1 L2 R2 create/share options L3 R3; B2: PS, touchpad.
+ * PAD_DUALSENSE=0 turns it off.
+ * -----------------------------------------------------------------------*/
+#include <setupapi.h>
+
+typedef struct { ULONG Size; USHORT VendorID, ProductID, VersionNumber; } pad_hidd_attributes;
+typedef BOOLEAN (__stdcall *pad_hidd_getattr_fn)(HANDLE, pad_hidd_attributes*);
+typedef HDEVINFO (WINAPI *pad_sdi_getclassdevs_fn)(const GUID*, PCWSTR, HWND, DWORD);
+typedef BOOL (WINAPI *pad_sdi_enumif_fn)(HDEVINFO, PSP_DEVINFO_DATA, const GUID*, DWORD, PSP_DEVICE_INTERFACE_DATA);
+typedef BOOL (WINAPI *pad_sdi_getdetail_fn)(HDEVINFO, PSP_DEVICE_INTERFACE_DATA, PSP_DEVICE_INTERFACE_DETAIL_DATA_W,
+                                            DWORD, PDWORD, PSP_DEVINFO_DATA);
+typedef BOOL (WINAPI *pad_sdi_destroy_fn)(HDEVINFO);
+
+static pad_hidd_getattr_fn     p_hidd_getattr;
+static pad_sdi_getclassdevs_fn p_sdi_getclassdevs;
+static pad_sdi_enumif_fn       p_sdi_enumif;
+static pad_sdi_getdetail_fn    p_sdi_getdetail;
+static pad_sdi_destroy_fn      p_sdi_destroy;
+
+static SRWLOCK       s_ds_lock = SRWLOCK_INIT;
+static u8            s_ds_report[80];
+static DWORD         s_ds_len;          /* 0: nothing connected */
+static int           s_ds_kind;         /* 1 DualSense, 2 DualShock 4 */
+static int           s_ds_started;
+static wchar_t       s_ds_path[512];    /* device path, for the rumble writer's own handle */
+static HANDLE        s_ds_rumble_ev;    /* auto-reset: new motor levels to send */
+static volatile LONG s_ds_motor;        /* large << 8 | small, 0..255 each */
+
+static int pad_ds_is_sony_pad(USHORT vid, USHORT pid)
+{
+    if (vid != 0x054C) return 0;
+    if (pid == 0x0CE6 || pid == 0x0DF2) return 1;                 /* DualSense, DualSense Edge */
+    if (pid == 0x05C4 || pid == 0x09CC || pid == 0x0BA0) return 2; /* DualShock 4 v1/v2, dongle */
+    return 0;
+}
+
+static HANDLE pad_ds_open(int* kind)
+{
+    static const GUID hid_guid = { 0x4D1E55B2, 0xF16F, 0x11CF, { 0x88, 0xCB, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30 } };
+    HANDLE found = INVALID_HANDLE_VALUE;
+    HDEVINFO set = p_sdi_getclassdevs(&hid_guid, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (set == INVALID_HANDLE_VALUE) return found;
+    SP_DEVICE_INTERFACE_DATA ifd; ifd.cbSize = sizeof ifd;
+    for (DWORD i = 0; found == INVALID_HANDLE_VALUE && p_sdi_enumif(set, NULL, &hid_guid, i, &ifd); i++) {
+        union { SP_DEVICE_INTERFACE_DETAIL_DATA_W d; char buf[1024]; } det;
+        det.d.cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+        if (!p_sdi_getdetail(set, &ifd, &det.d, sizeof det, NULL, NULL)) continue;
+        HANDLE h = CreateFileW(det.d.DevicePath, GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        pad_hidd_attributes at; at.Size = sizeof at;
+        const int k = p_hidd_getattr(h, &at) ? pad_ds_is_sony_pad(at.VendorID, at.ProductID) : 0;
+        if (k) { found = h; *kind = k;
+                 wcsncpy(s_ds_path, det.d.DevicePath, 511); s_ds_path[511] = 0;
+                 printf("[cellPad] %s found (VID 054C PID %04X)\n", k == 1 ? "DualSense" : "DualShock 4", at.ProductID); }
+        else CloseHandle(h);
+    }
+    p_sdi_destroy(set);
+    return found;
+}
+
+static DWORD WINAPI pad_ds_thread(LPVOID unused)
+{
+    (void)unused;
+    for (;;) {
+        int kind = 0;
+        HANDLE h = pad_ds_open(&kind);
+        if (h == INVALID_HANDLE_VALUE) { Sleep(2000); continue; }
+        u8 buf[sizeof s_ds_report];
+        DWORD n;
+        int first = 1;
+        while (ReadFile(h, buf, sizeof buf, &n, NULL) && n) {
+            if (first) {
+                first = 0;
+                printf("[cellPad] first report: %lu bytes:", (unsigned long)n);
+                for (int k = 0; k < 12; k++) printf(" %02X", buf[k]);
+                printf("\n");
+            }
+            AcquireSRWLockExclusive(&s_ds_lock);
+            memcpy(s_ds_report, buf, n); s_ds_len = n; s_ds_kind = kind;
+            ReleaseSRWLockExclusive(&s_ds_lock);
+        }
+        printf("[cellPad] DualSense/DualShock 4 disconnected\n");
+        AcquireSRWLockExclusive(&s_ds_lock);
+        s_ds_len = 0;
+        ReleaseSRWLockExclusive(&s_ds_lock);
+        CloseHandle(h);
+        Sleep(1000);
+    }
+    return 0;
+}
+
+/* Rumble: DualSense USB output report 0x02 (48 bytes): flags 0x03 (compatible
+ * vibration), then the right (high-frequency, PS3 small) and left (low-frequency,
+ * PS3 large) motor. Sent from this thread through its own handle, so neither the
+ * game thread nor the reader's pending ReadFile waits on the other. Bluetooth
+ * needs report 0x31 with a CRC and is not sent (the pad stays still). */
+static DWORD WINAPI pad_ds_rumble_thread(LPVOID unused)
+{
+    (void)unused;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    LONG sent = 0;
+    for (;;) {
+        WaitForSingleObject(s_ds_rumble_ev, INFINITE);
+        const LONG m = s_ds_motor;
+        AcquireSRWLockShared(&s_ds_lock);
+        const int usb = s_ds_len == 64 && s_ds_kind == 1;
+        ReleaseSRWLockShared(&s_ds_lock);
+        if (!usb || m == sent) continue;
+        if (h == INVALID_HANDLE_VALUE)
+            h = CreateFileW(s_ds_path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        u8 rep[48]; memset(rep, 0, sizeof rep);
+        rep[0] = 0x02; rep[1] = 0x03;
+        rep[3] = (u8)(m & 0xFF); rep[4] = (u8)((m >> 8) & 0xFF);
+        DWORD w;
+        if (WriteFile(h, rep, sizeof rep, &w, NULL)) sent = m;
+        else { CloseHandle(h); h = INVALID_HANDLE_VALUE; }   /* unplugged: reopen next time */
+    }
+    return 0;
+}
+
+static void pad_ds_rumble(u8 small_on, u8 large)
+{
+    if (!s_ds_rumble_ev) return;
+    InterlockedExchange(&s_ds_motor, (LONG)large << 8 | (small_on ? 0xFF : 0));
+    SetEvent(s_ds_rumble_ev);
+}
+
+static void pad_ds_start(void)
+{
+    if (s_ds_started) return;
+    s_ds_started = 1;
+    const char* e = getenv("PAD_DUALSENSE");
+    if (e && e[0] == '0') return;
+    HMODULE hid = LoadLibraryW(L"hid.dll"), sdi = LoadLibraryW(L"setupapi.dll");
+    if (!hid || !sdi) return;
+    p_hidd_getattr     = (pad_hidd_getattr_fn)(void (*)(void))GetProcAddress(hid, "HidD_GetAttributes");
+    p_sdi_getclassdevs = (pad_sdi_getclassdevs_fn)(void (*)(void))GetProcAddress(sdi, "SetupDiGetClassDevsW");
+    p_sdi_enumif       = (pad_sdi_enumif_fn)(void (*)(void))GetProcAddress(sdi, "SetupDiEnumDeviceInterfaces");
+    p_sdi_getdetail    = (pad_sdi_getdetail_fn)(void (*)(void))GetProcAddress(sdi, "SetupDiGetDeviceInterfaceDetailW");
+    p_sdi_destroy      = (pad_sdi_destroy_fn)(void (*)(void))GetProcAddress(sdi, "SetupDiDestroyDeviceInfoList");
+    if (!p_hidd_getattr || !p_sdi_getclassdevs || !p_sdi_enumif || !p_sdi_getdetail || !p_sdi_destroy) return;
+    HANDLE t = CreateThread(NULL, 0, pad_ds_thread, NULL, 0, NULL);
+    if (t) CloseHandle(t);
+    s_ds_rumble_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (s_ds_rumble_ev) { t = CreateThread(NULL, 0, pad_ds_rumble_thread, NULL, 0, NULL); if (t) CloseHandle(t); }
+}
+
+/* Fills hs from the newest report; 0 when no Sony pad is connected. */
+static int pad_poll_dualsense(PadHostState* hs)
+{
+    pad_ds_start();
+    u8 r[sizeof s_ds_report]; DWORD n; int kind;
+    AcquireSRWLockShared(&s_ds_lock);
+    n = s_ds_len; kind = s_ds_kind;
+    if (n) memcpy(r, s_ds_report, n);
+    ReleaseSRWLockShared(&s_ds_lock);
+    if (!n) return 0;
+
+    /* sticks at s, buttons B0 B1 B2 at b, triggers at t */
+    int s, b, t;
+    if (kind == 1 && r[0] == 0x01 && n >= 64)      { s = 1; t = 5; b = 8; }   /* DualSense USB */
+    else if (kind == 1 && r[0] == 0x31 && n >= 12) { s = 2; t = 6; b = 9; }   /* DualSense BT full */
+    else if (r[0] == 0x01 && n >= 10)              { s = 1; b = 5; t = 8; }   /* BT simple, DS4 USB */
+    else if (kind == 2 && r[0] == 0x11 && n >= 12) { s = 3; b = 7; t = 10; }  /* DS4 BT full */
+    else return hs->connected;                                                 /* other report: keep state */
+
+    const u8 b0 = r[b], b1 = r[b + 1], b2 = r[b + 2];
+    u16 btns = 0;
+    switch (b0 & 0x0F) {
+    case 0: btns |= CELL_PAD_CTRL_UP; break;
+    case 1: btns |= CELL_PAD_CTRL_UP | CELL_PAD_CTRL_RIGHT; break;
+    case 2: btns |= CELL_PAD_CTRL_RIGHT; break;
+    case 3: btns |= CELL_PAD_CTRL_DOWN | CELL_PAD_CTRL_RIGHT; break;
+    case 4: btns |= CELL_PAD_CTRL_DOWN; break;
+    case 5: btns |= CELL_PAD_CTRL_DOWN | CELL_PAD_CTRL_LEFT; break;
+    case 6: btns |= CELL_PAD_CTRL_LEFT; break;
+    case 7: btns |= CELL_PAD_CTRL_UP | CELL_PAD_CTRL_LEFT; break;
+    default: break;
+    }
+    if (b0 & 0x10) btns |= CELL_PAD_CTRL_SQUARE;
+    if (b0 & 0x20) btns |= CELL_PAD_CTRL_CROSS;
+    if (b0 & 0x40) btns |= CELL_PAD_CTRL_CIRCLE;
+    if (b0 & 0x80) btns |= CELL_PAD_CTRL_TRIANGLE;
+    if (b1 & 0x01) btns |= CELL_PAD_CTRL_L1;
+    if (b1 & 0x02) btns |= CELL_PAD_CTRL_R1;
+    if (r[t] > PAD_TRIGGER_THRESHOLD)     btns |= CELL_PAD_CTRL_L2;
+    if (r[t + 1] > PAD_TRIGGER_THRESHOLD) btns |= CELL_PAD_CTRL_R2;
+    if (b1 & 0x10) btns |= CELL_PAD_CTRL_SELECT;      /* Create / Share */
+    if (b1 & 0x20) btns |= CELL_PAD_CTRL_START;       /* Options */
+    if (b1 & 0x40) btns |= CELL_PAD_CTRL_L3;
+    if (b1 & 0x80) btns |= CELL_PAD_CTRL_R3;
+    if (b2 & 0x02) btns |= CELL_PAD_CTRL_SELECT;      /* touchpad click: SELECT too */
+
+    hs->connected = 1;
+    hs->buttons = btns;
+    /* Motion: little-endian s16 gyro X Y Z then accel X Y Z, at fixed offsets
+     * in the full reports (Linux hid-playstation's layouts); the BT simple
+     * report has none. Converted as RPCS3 converts a DualSense/DS4 to a
+     * SIXAXIS: accel / 8192 per g, negated, * 113 + 512 (at rest, flat: Y =
+     * 399, as the old fixed values had it); yaw rate / 16 per deg/s, negated,
+     * * 123/90 + 512. Heavenly Sword steers Kai's arrows (aftertouch) by tilt.
+     * PAD_DS_MOTION=0: the fixed at-rest values. */
+    {
+        static int motion = -1;
+        if (motion < 0) { const char* e = getenv("PAD_DS_MOTION"); motion = !(e && *e == '0'); }
+        int g = -1;
+        if (kind == 1 && r[0] == 0x01 && n >= 64)      g = 16;   /* DualSense USB */
+        else if (kind == 1 && r[0] == 0x31 && n >= 35) g = 17;   /* DualSense BT full */
+        else if (kind == 2 && r[0] == 0x01 && n >= 32) g = 14;   /* DS4 USB */
+        else if (kind == 2 && r[0] == 0x11 && n >= 35) g = 16;   /* DS4 BT full */
+        hs->has_motion = motion && g >= 0;
+        if (hs->has_motion) {
+#define PAD_S16(o) ((int)(short)(u16)(r[(o)] | (r[(o) + 1] << 8)))
+#define PAD_10BIT(v) ((u16)((v) < 0.0f ? 0 : (v) > 1023.0f ? 1023 : (int)((v) + 0.5f)))
+            const int a = g + 6;
+            for (int k = 0; k < 3; k++)
+                hs->sensor[k] = PAD_10BIT(-(float)PAD_S16(a + 2 * k) / 8192.0f * 113.0f + 512.0f);
+            /* gyro X, as before 12-09 (Russ 12-15: the 12-09 change to gyro Y "made aiming up break"; reverted). */
+            hs->sensor[3] = PAD_10BIT(-(float)PAD_S16(g) / 16.0f * (123.0f / 90.0f) + 512.0f);
+#undef PAD_S16
+#undef PAD_10BIT
+            static int lg = -1; static ULONGLONG lt;
+            if (lg < 0) { const char* e = getenv("PAD_DS_MOTION_LOG"); lg = e && *e == '1'; }
+            if (lg && GetTickCount64() - lt >= 1000) {
+                lt = GetTickCount64();
+                fprintf(stderr, "[pad motion] accel %u %u %u gyro %u%c",
+                        hs->sensor[0], hs->sensor[1], hs->sensor[2], hs->sensor[3], 10);
+            }
+        }
+    }
+    /* The same radial deadzone as the XInput path. A DualSense at rest reports
+     * a few counts off centre (7D 80 84 7E here); passed raw, the title saw the
+     * sticks always slightly deflected -- Heavenly Sword never showed its
+     * attack / ladder / camera tutorials, which wait for an idle stick. */
+#define PAD_DS_AXIS(v) pad_xinput_stick_to_u8((short)((int)(v) <= 0 ? -32768 : ((int)(v) - 128) * 258), PAD_STICK_DEADZONE)
+    hs->analog_lx = PAD_DS_AXIS(r[s]);     hs->analog_ly = PAD_DS_AXIS(r[s + 1]);
+    hs->analog_rx = PAD_DS_AXIS(r[s + 2]); hs->analog_ry = PAD_DS_AXIS(r[s + 3]);
+#undef PAD_DS_AXIS
+    hs->trigger_l2 = r[t];    hs->trigger_r2 = r[t + 1];
+    hs->press_up       = (btns & CELL_PAD_CTRL_UP)       ? 255 : 0;
+    hs->press_down     = (btns & CELL_PAD_CTRL_DOWN)     ? 255 : 0;
+    hs->press_left     = (btns & CELL_PAD_CTRL_LEFT)     ? 255 : 0;
+    hs->press_right    = (btns & CELL_PAD_CTRL_RIGHT)    ? 255 : 0;
+    hs->press_triangle = (btns & CELL_PAD_CTRL_TRIANGLE) ? 255 : 0;
+    hs->press_circle   = (btns & CELL_PAD_CTRL_CIRCLE)   ? 255 : 0;
+    hs->press_cross    = (btns & CELL_PAD_CTRL_CROSS)    ? 255 : 0;
+    hs->press_square   = (btns & CELL_PAD_CTRL_SQUARE)   ? 255 : 0;
+    hs->press_l1       = (btns & CELL_PAD_CTRL_L1)       ? 255 : 0;
+    hs->press_r1       = (btns & CELL_PAD_CTRL_R1)       ? 255 : 0;
+    return 1;
 }
 
 #endif /* PAD_BACKEND_XINPUT */
@@ -803,8 +1143,11 @@ static void pad_poll_backend(void)
 
 #if PAD_BACKEND_XINPUT
     pad_poll_xinput();
+    if (!s_host_state[0].connected) pad_poll_dualsense(&s_host_state[0]);
 #elif PAD_BACKEND_SDL2
     pad_poll_sdl2();
+#else
+    pad_poll_host_program();
 #endif
     if (!s_host_state[0].connected) pad_poll_keyboard();
     pad_track_assign();
@@ -879,6 +1222,138 @@ void cellPad_poll(void)
  * written for host pointers and was never actually invoked until its NIDs
  * were fixed.) These used to be redeclared here with a 64-bit address
  * parameter, which conflicts with the header now that it is included. */
+
+/* PAD_REC=<path>: record what port 0 hands the game -- every packet whose words
+ * 2..23 (digital buttons, both sticks, pressures, motion) differ from the last
+ * one, as "<flip> w2 .. w23" in hex, keyed on the guest flip count. A human's
+ * fight can then be replayed on another machine (the PS5) instead of a fixed
+ * script. PAD_REPLAY=<path>[,<flip shift>]: feed such a file back -- each packet
+ * of port 0 carries the last recorded state at or before the current flip (plus
+ * shift), overriding the host pad. Flips, not wall time, so a slower machine
+ * replays the same frames; the game's own timing still drifts apart from the
+ * recording after a while (enemies will not decide identically). */
+#define PADGAP_MS   150   /* a frame this slow is a loading frame */
+#define PADGAP_SPAN 180   /* slow frames closer than this (flips) are one load */
+#define PADREC_W0 2
+#define PADREC_N  22
+static void pad_rec_replay(CellPadData* data)
+{
+    static int mode = -1;                 /* 0 off, 1 rec, 2 replay */
+    static FILE* rf;
+    static u16 last[PADREC_N];
+    static u32 last_flush;
+    static u32* rp_flip; static u16* rp_w; static int rp_n, rp_i; static long rp_shift;
+    /* Load anchors. A loading screen takes a different number of frames on every
+     * run, so a replay keyed on flips drifts by that much at every load. The
+     * recording notes each slow frame (>= PADGAP_MS) as "# gap <flip> <ms>"; slow
+     * frames less than PADGAP_SPAN flips apart are one load, whose anchor is the
+     * flip after its last slow frame. The replay counts loads the same way and, on
+     * every slow frame of load k, re-keys the recording so that "now" is anchor k:
+     * the frame after the load lines up with the frame after the recorded load.
+     * PAD_REPLAY_ANCHOR=0: off. */
+    static u32 rp_anchor[64]; static int rp_na;
+    static u32 g_prev_flip; static unsigned long long g_prev_t; static u32 g_last_gap; static int g_load = -1;
+    if (mode < 0) {
+        const char* r = getenv("PAD_REC");
+        const char* p = getenv("PAD_REPLAY");
+        mode = 0;
+        if (p && *p) {
+            char path[512]; strncpy(path, p, sizeof path - 1); path[sizeof path - 1] = 0;
+            char* c = strrchr(path, ',');
+            if (c && c > path + 2) { rp_shift = strtol(c + 1, 0, 0); *c = 0; }
+            FILE* f = fopen(path, "rb");
+            if (f) {
+                int cap = 4096; char line[512];
+                rp_flip = (u32*)malloc(sizeof(u32) * cap); rp_w = (u16*)malloc(sizeof(u16) * PADREC_N * cap);
+                while (rp_flip && rp_w && fgets(line, sizeof line, f)) {
+                    if (line[0] == '#') {
+                        unsigned long gf, gms;
+                        if (sscanf(line, "# gap %lu %lu", &gf, &gms) == 2) {
+                            if (rp_na == 0 || gf - g_last_gap >= PADGAP_SPAN) { if (rp_na < 64) rp_anchor[rp_na++] = (u32)gf; }
+                            else rp_anchor[rp_na - 1] = (u32)gf;
+                            g_last_gap = (u32)gf;
+                        }
+                        continue;
+                    }
+                    char* q = line; unsigned long fl = strtoul(q, &q, 10); int k;
+                    if (rp_n == cap) { cap *= 2; rp_flip = (u32*)realloc(rp_flip, sizeof(u32) * cap);
+                                       rp_w = (u16*)realloc(rp_w, sizeof(u16) * PADREC_N * cap);
+                                       if (!rp_flip || !rp_w) break; }
+                    for (k = 0; k < PADREC_N; k++) { char* e; unsigned long v = strtoul(q, &e, 16); if (e == q) break; q = e; rp_w[rp_n * PADREC_N + k] = (u16)v; }
+                    if (k == PADREC_N) rp_flip[rp_n++] = (u32)fl;
+                }
+                fclose(f);
+                mode = rp_n ? 2 : 0;
+            }
+            g_last_gap = 0;
+            { const char* a = getenv("PAD_REPLAY_ANCHOR"); if (a && *a == '0') rp_na = 0; }
+            printf("[cellPad] PAD_REPLAY %s: %d states, flip shift %ld, %d load anchors%s\n", path, rp_n, rp_shift, rp_na, mode == 2 ? "" : " (NOT replaying)");
+            fflush(stdout);
+        } else if (r && *r) {
+            rf = fopen(r, "w");
+            if (rf) { mode = 1; fprintf(rf, "# flip, then cellPad words 2..23 (hex)\n"); }
+            printf("[cellPad] PAD_REC %s%s\n", r, rf ? "" : " (could not open)"); fflush(stdout);
+            for (int k = 0; k < PADREC_N; k++) last[k] = 0xFFFF;
+        }
+    }
+    if (!mode || data->len <= 0) return;
+    const u32 flip = cellGcm_flip_request_count();
+    int slow = 0; unsigned long long slow_ms = 0;
+    if (flip != g_prev_flip) {
+        const unsigned long long t = GetTickCount64();
+        if (g_prev_t && (t - g_prev_t) >= (unsigned long long)PADGAP_MS * (flip - g_prev_flip)) { slow = 1; slow_ms = t - g_prev_t; }
+        g_prev_flip = flip; g_prev_t = t;
+    }
+    if (mode == 1) {
+        if (slow) fprintf(rf, "# gap %u %llu\n", flip, slow_ms);
+        if (memcmp(last, &data->button[PADREC_W0], sizeof last)) {
+            memcpy(last, &data->button[PADREC_W0], sizeof last);
+            fprintf(rf, "%u", flip);
+            for (int k = 0; k < PADREC_N; k++) fprintf(rf, " %X", last[k]);
+            fputc('\n', rf);
+        }
+        if (flip - last_flush >= 30) { last_flush = flip; fflush(rf); }
+        return;
+    }
+    /* PAD_REPLAY_SYNC=<rec flip>@<sec>: hold the replay off (the host pad and
+     * PAD_SCRIPT drive the menus) until <sec> on the PAD_SCRIPT clock, then play
+     * the recording from <rec flip> on. Menus and loading screens take a different
+     * number of frames on every run, so a recording replayed from boot goes out of
+     * step on the title screen; synced at a known point (the cutscene skip into a
+     * level) it starts where the human's play started. */
+    {
+        static int sync = -1; static unsigned long sync_rec; static double sync_sec; static unsigned long long t0;
+        if (sync < 0) {
+            const char* s = getenv("PAD_REPLAY_SYNC");
+            sync = 0;
+            if (s && *s) { char* e; sync_rec = strtoul(s, &e, 10); if (*e == '@') { sync_sec = strtod(e + 1, 0); sync = 1; t0 = GetTickCount64(); } }
+            if (sync) { printf("[cellPad] PAD_REPLAY_SYNC: recording flip %lu at %.1f s\n", sync_rec, sync_sec); fflush(stdout); }
+        }
+        if (sync == 1) {
+            if (pad_clock(t0) < sync_sec) return;
+            sync = 2; rp_shift = (long)sync_rec - (long)flip; rp_i = 0;
+            printf("[cellPad] PAD_REPLAY_SYNC: replay starts at flip %u (recording flip %lu, shift %ld)\n", flip, sync_rec, rp_shift); fflush(stdout);
+        }
+    }
+    if (slow && rp_na) {
+        if (g_load < 0 || flip - g_last_gap >= PADGAP_SPAN) g_load++;
+        g_last_gap = flip;
+        if (g_load < rp_na) {
+            const long ns = (long)rp_anchor[g_load] - (long)flip;
+            if (ns != rp_shift) {
+                /* re-key; rp_i is re-found from the start (a negative step) */
+                if (ns < rp_shift) rp_i = 0;
+                { static int n; if (n++ < 200) { printf("[cellPad] PAD_REPLAY load %d: flip %u = recording flip %u (shift %ld -> %ld)\n", g_load, flip, rp_anchor[g_load], rp_shift, ns); fflush(stdout); } }
+                rp_shift = ns;
+            }
+        }
+    }
+    const long now = (long)flip + rp_shift;
+    while (rp_i + 1 < rp_n && (long)rp_flip[rp_i + 1] <= now) rp_i++;
+    if ((long)rp_flip[rp_i] > now) return;          /* before the first recorded state */
+    memcpy(&data->button[PADREC_W0], &rp_w[rp_i * PADREC_N], sizeof(u16) * PADREC_N);
+    { static int done; if (!done && rp_i + 1 == rp_n) { done = 1; printf("[cellPad] PAD_REPLAY reached its last state at flip %u\n", flip); fflush(stdout); } }
+}
 
 s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
 {
@@ -1187,11 +1662,18 @@ skip_inject: ;
 
     /* Sensor data (only meaningful if SENSOR_ON) */
     if (setting & CELL_PAD_SETTING_SENSOR_ON) {
+        if (hs->has_motion) {   /* a DualSense / DS4 (pad_poll_dualsense) */
+            data->button[CELL_PAD_BTN_OFFSET_SENSOR_X] = hs->sensor[0];
+            data->button[CELL_PAD_BTN_OFFSET_SENSOR_Y] = hs->sensor[1];
+            data->button[CELL_PAD_BTN_OFFSET_SENSOR_Z] = hs->sensor[2];
+            data->button[CELL_PAD_BTN_OFFSET_SENSOR_G] = hs->sensor[3];
+        } else {
         /* Default sensor values: accelerometer at rest (512 = 1g center) */
         data->button[CELL_PAD_BTN_OFFSET_SENSOR_X] = 512;
         data->button[CELL_PAD_BTN_OFFSET_SENSOR_Y] = 399; /* gravity */
         data->button[CELL_PAD_BTN_OFFSET_SENSOR_Z] = 512;
         data->button[CELL_PAD_BTN_OFFSET_SENSOR_G] = 512;
+        }
     }
     }  /* end connected block */
 
@@ -1221,6 +1703,7 @@ emit:
      * attack firing once.
      *
      * PAD_ALWAYS_CHANGE=1 restores the old always-a-packet behaviour. */
+    if (port_no == 0) pad_rec_replay(data);
     {
         unsigned int ea = (unsigned int)(uintptr_t)data_guest;
         vm_write32((unsigned long long)ea + 0, (unsigned int)data->len);   /* len (s32) */
@@ -1513,6 +1996,8 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
         vib.wRightMotorSpeed = (WORD)hi;
         if (p_xi_set_state) p_xi_set_state((DWORD)port_no, &vib);
     }
+    if (port_no == 0)   /* a DualSense serving port 0 (no-op otherwise) */
+        pad_ds_rumble(param->motor[CELL_PAD_ACTUATOR_PARAM_SMALL], param->motor[CELL_PAD_ACTUATOR_PARAM_LARGE]);
 #endif
 
 #if PAD_BACKEND_SDL2

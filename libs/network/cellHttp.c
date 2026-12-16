@@ -719,6 +719,7 @@ s32 cellHttpRecvResponse(CellHttpTransId transId, void* buf, u32 size,
          * number whenever a body outgrew the header read. */
         vm_note_host_write(GUEST_PTR(buf, char*) + filled, want);   /* kernel write into guest memory */
         int n = recv(t->sock, GUEST_PTR(buf, char*) + filled, (int)want, 0);
+        if (n > 0) vm_note_host_write(GUEST_PTR(buf, char*) + filled, (size_t)n);   /* and now that it is made (vm_swatch.h) */
         if (n < 0) {
             /* Error - if we already have some data, return it */
             if (filled > 0)

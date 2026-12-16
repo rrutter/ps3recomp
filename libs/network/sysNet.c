@@ -648,6 +648,7 @@ int32_t sys_net_bnet_recv(int32_t s, void* buf, uint32_t len, int32_t flags)
     vm_note_host_write(GUEST_PTR(EA(buf), char*), len);   /* kernel write into guest memory */
     int n = recv(s_sockets[s].host_fd, GUEST_PTR(EA(buf), char*), (int)len, host_recv_flags(flags));
     vm_note_write_check(n == HOST_SOCKET_ERROR && host_access_fault(), "sys_net recv");
+    if (n > 0) vm_note_host_write(GUEST_PTR(EA(buf), char*), (size_t)n);   /* and now that it is made (vm_swatch.h) */
     if (net_trace() && n != HOST_SOCKET_ERROR) trace("recv", s, n, NULL);
     return n == HOST_SOCKET_ERROR ? host_fail() : n;
 }
@@ -670,6 +671,7 @@ int32_t sys_net_bnet_recvfrom(int32_t s, void* buf, uint32_t len, int32_t flags,
         n = recvfrom(s_sockets[s].host_fd, GUEST_PTR(EA(buf), char*), (int)len,
                      host_recv_flags(flags), (struct sockaddr*)&a, &alen);
         vm_note_write_check(n == HOST_SOCKET_ERROR && host_access_fault(), "sys_net recvfrom");
+        if (n > 0) vm_note_host_write(GUEST_PTR(EA(buf), char*), (size_t)n);   /* and now that it is made (vm_swatch.h) */
         if (n == HOST_SOCKET_ERROR) return host_fail();
         if (s_sockets[s].p2p && n > 0) {
             uint32_t un = (uint32_t)n;
