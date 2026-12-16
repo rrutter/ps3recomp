@@ -27,6 +27,9 @@
 
 #include "rsx_shader_spirv.h"
 
+/* cellGcmSys.c: translations counted for the port's [fps] line */
+extern "C" volatile unsigned long long g_rsx_spirv_translations;
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -75,6 +78,7 @@ int translate(const char* hlsl, int stage, std::vector<unsigned int>& spirv,
     const EShMessages msgs =
         (EShMessages)(EShMsgSpvRules | EShMsgVulkanRules | EShMsgReadHlsl);
 
+    __atomic_fetch_add(&g_rsx_spirv_translations, 1ull, __ATOMIC_RELAXED);
     glslang::TShader shader(lang);
     const char* strings[1] = { hlsl };
     shader.setStrings(strings, 1);
@@ -83,7 +87,13 @@ int translate(const char* hlsl, int stage, std::vector<unsigned int>& spirv,
     shader.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_0);
     /* SPIR-V FragCoord.w is 1/w (FXC's SV_POSITION.w is w): tells the FP
      * decompiler's _rsx_inv_w helper which one it gets. */
-    shader.setPreamble("#define RSX_FRAGCOORD_W_IS_RCP 1\n");
+    /* RSX_POINT_SIZE_BUILTIN (vertex only): the decompiled VSOutput gains
+     * [[vk::builtin("PointSize")]] psz and VPConst its vp_pointsize row
+     * (rsx_vp_decompiler.h). Vulkan leaves a point's size undefined unless the
+     * vertex stage writes it (VUID-VkGraphicsPipelineCreateInfo-topology-08773). */
+    shader.setPreamble(lang == EShLangVertex
+        ? "#define RSX_FRAGCOORD_W_IS_RCP 1\n#define RSX_POINT_SIZE_BUILTIN 1\n"
+        : "#define RSX_FRAGCOORD_W_IS_RCP 1\n");
     shader.setEntryPoint("main");
     shader.setAutoMapBindings(true);
     shader.setAutoMapLocations(true);
@@ -115,6 +125,42 @@ int translate(const char* hlsl, int stage, std::vector<unsigned int>& spirv,
         return -1;
     }
     return 0;
+}
+
+/* Point sprites: rsx_fp_apply_point_sprite adds a PSInput member _rsx_pc for
+ * the position inside the sprite. glslang's HLSL front end has no mapping to
+ * the PointCoord built-in (neither [[vk::builtin("PointCoord")]] nor an SV_
+ * semantic: checked against the SDK's glslangValidator 1.4.363), so the member
+ * comes out as an ordinary input at some Location -- which then read whatever
+ * the vertex stage wrote there (VUID-RuntimeSpirv-maintenance4-06817). Turn
+ * that decoration into BuiltIn PointCoord: same word count, and the variable is
+ * already the vec2 float Input the built-in requires. Idempotent, so it also
+ * fixes SPIR-V cached before this existed. */
+static void point_coord_patch(std::vector<unsigned int>& w)
+{
+    if (w.size() < 5) return;
+    static const char want[] = "input._rsx_pc";
+    unsigned int id = 0;
+    for (size_t i = 5; i < w.size();) {
+        const unsigned int n = w[i] >> 16, op = w[i] & 0xFFFFu;
+        if (!n || i + n > w.size()) return;
+        if (op == 5u /* OpName */ && n >= 3) {
+            const char* s = (const char*)&w[i + 2];
+            const size_t room = (size_t)(n - 2) * 4u;
+            if (room > sizeof want - 1 && memcmp(s, want, sizeof want) == 0) { id = w[i + 1]; break; }
+        }
+        i += n;
+    }
+    if (!id) return;
+    for (size_t i = 5; i < w.size();) {
+        const unsigned int n = w[i] >> 16, op = w[i] & 0xFFFFu;
+        if (!n || i + n > w.size()) return;
+        if (op == 71u /* OpDecorate */ && n == 4 && w[i + 1] == id && w[i + 2] == 30u /* Location */) {
+            w[i + 2] = 11u;   /* BuiltIn */
+            w[i + 3] = 16u;   /* PointCoord */
+        }
+        i += n;
+    }
 }
 
 /* ---- translation cache ------------------------------------------------- */
@@ -261,6 +307,7 @@ extern "C" int rsx_hlsl_to_spirv(const char* hlsl, int stage,
             c.stats.translations++;
             if (!dir.empty()) cache_store(path, key, spirv);
         }
+        if (stage == RSX_SHADER_STAGE_FRAGMENT) point_coord_patch(spirv);
         it = c.map.emplace(key, std::move(spirv)).first;
     }
     const std::vector<unsigned int>& spirv = it->second;

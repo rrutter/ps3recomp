@@ -423,6 +423,16 @@ int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
     if (tr < 0) tr = getenv("RSX_TRACE") ? 1 : 0;
     if (tr || !count) return 0;
     const u32 end = method + count * 4;
+    if (!state) {
+        /* Classify only (the legacy rsx_state is not live -- the draw engine
+         * takes every word itself): the same answer as below, no copies. The
+         * copies into a state nothing reads cost ~1% of the RSX thread. */
+        if (method >= NV4097_SET_TRANSFORM_PROGRAM && end <= NV4097_SET_TRANSFORM_PROGRAM + 32 * 4) return 1;
+        if (method >= NV4097_SET_TRANSFORM_CONSTANT_LOAD &&
+            end <= NV4097_SET_TRANSFORM_CONSTANT + NV4097_SET_TRANSFORM_CONSTANT_DWORDS * 4)
+            return (method == NV4097_SET_TRANSFORM_CONSTANT_LOAD || method >= NV4097_SET_TRANSFORM_CONSTANT) ? 1 : 0;
+        return 0;
+    }
     if (method >= NV4097_SET_TRANSFORM_PROGRAM && end <= NV4097_SET_TRANSFORM_PROGRAM + 32 * 4) {
         for (u32 i = 0; i < count; i++) {
             u32 v; memcpy(&v, src + i * 4, 4);
@@ -440,6 +450,28 @@ int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
         } else if (method < NV4097_SET_TRANSFORM_CONSTANT) {
             return 0;
         }
+        /* The words land contiguously in vertex_constants from slot
+         * load + reg/4, lane reg%4: one byte-swapping copy and one dirty-range
+         * update instead of a call per word (~4% of the RSX thread in
+         * Heavenly Sword). Per-word path while TCONST_DBG / SEQ_DBG are set. */
+        static int dbg = -1;
+        if (dbg < 0) dbg = (getenv("TCONST_DBG") || getenv("SEQ_DBG")) ? 1 : 0;
+        const u32 reg0 = (method + i * 4 - NV4097_SET_TRANSFORM_CONSTANT) / 4;
+        const u32 first = state->transform_constant_load * 4u + reg0, n = count - i;
+        if (!dbg && n && first + n <= RSX_MAX_VERTEX_CONSTANTS * 4u) {
+            u32* dst = (u32*)&state->vertex_constants[0][0] + first;
+            const u8* sp = src + i * 4;
+            for (u32 k = 0; k < n; k++) { u32 v; memcpy(&v, sp + k * 4, 4); dst[k] = __builtin_bswap32(v); }
+            const u32 lo = first >> 2, hi = (first + n - 1) >> 2;
+            if (!state->vertex_constants_dirty) {
+                state->vertex_constants_lo = lo; state->vertex_constants_hi = hi;
+                state->vertex_constants_dirty = 1;
+            } else {
+                if (lo < state->vertex_constants_lo) state->vertex_constants_lo = lo;
+                if (hi > state->vertex_constants_hi) state->vertex_constants_hi = hi;
+            }
+            return 1;
+        }
         for (; i < count; i++) {
             u32 v; memcpy(&v, src + i * 4, 4);
             rsx_vp_const_word(state, (method + i * 4 - NV4097_SET_TRANSFORM_CONSTANT) / 4, __builtin_bswap32(v));
@@ -449,8 +481,19 @@ int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
     return 0;
 }
 
+/* Called before a method whose effect the PPU can observe (a reference value,
+ * a semaphore or label release, a report): a backend that defers work reading
+ * guest memory (vertex conversion) finishes it here, so the guest never sees
+ * the RSX past a draw whose inputs are still being read. */
+void (*g_rsx_sync_hook)(void) = 0;
+
 int rsx_process_method(rsx_state* state, u32 method, u32 data)
 {
+    if (g_rsx_sync_hook &&
+        (method == 0x0050 /* NV406E_SET_REFERENCE */ || method == 0x006C /* NV406E_SEMAPHORE_RELEASE */ ||
+         method == 0x1D70 /* BACK_END_WRITE_SEMAPHORE_RELEASE */ || method == 0x1D74 /* TEXTURE_READ_SEMAPHORE_RELEASE */ ||
+         method == 0x1800 /* GET_REPORT */))
+        g_rsx_sync_hook();
     /* RSX_TRACE=<N>: trace the first N methods (bare "1" keeps the old 250).
      * The fixed 250 was spent entirely on boot-time setup, so the methods around
      * the first real draw -- exactly the ones worth seeing -- were never traced. */
@@ -687,6 +730,14 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
     if (method == NV4097_SET_BLEND_ENABLE) {
         state->blend_enable = data ? 1 : 0;
         state->blend_dirty = 1;
+        return 0;
+    }
+    if (method == NV4097_SET_BLEND_COLOR) {
+        state->blend_color = data;
+        return 0;
+    }
+    if (method == 0x037Cu) {   /* NV4097_SET_BLEND_COLOR2 */
+        state->blend_color2 = data;
         return 0;
     }
     if (method == NV4097_SET_BLEND_FUNC_SFACTOR) {
@@ -953,6 +1004,21 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
     }
     if (method == NV4097_SET_INDEX_ARRAY_DMA) {
         state->index_array_dma = data;
+        return 0;
+    }
+    if (method == 0x1DACu) {   /* NV4097_SET_RESTART_INDEX_ENABLE */
+        state->restart_enable = data & 1u;
+        return 0;
+    }
+    if (method == 0x1DB0u) {   /* NV4097_SET_RESTART_INDEX */
+        state->restart_index = data;
+        return 0;
+    }
+    if (method == 0x1FECu) {   /* NV4097_SET_SHADER_PACKER: framebuffer sRGB */
+        { static u32 last = 0xFFFFFFFFu;
+          if (data != last) { last = data;
+              static int n = 0; if (n++ < 8) printf("[RSX] SET_SHADER_PACKER = 0x%X (framebuffer sRGB %s)\n", data, data ? "on" : "off"); } }
+        state->shader_packer = data;
         return 0;
     }
     if (method == NV4097_DRAW_INDEX_ARRAY) {

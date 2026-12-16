@@ -432,6 +432,59 @@ int rsx_vertex_remap_build(
         remap->occurrence_capacity = count;
     }
 
+    /* Dense path. A draw's indices almost always share one base index and
+     * cover a compact range of vertex ids: then a direct table over that range
+     * (a generation stamp and the unique slot per id) replaces the hash -- one
+     * load per reference instead of a hash, a probe and a 16-byte slot. Same
+     * result in the same order as the hash path below. */
+    {
+        const u32 base = refs[0].base_index;
+        u32 lo = refs[0].vertex_id, hi = lo;
+        int dense = 1;
+        for (u32 i = 1; i < count; i++) {
+            if (refs[i].base_index != base) { dense = 0; break; }
+            const u32 v = refs[i].vertex_id;
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+        }
+        const u32 span = hi - lo + 1u;
+        const u32 limit = count < 4096u ? 16384u : (count > (1u << 20) ? (1u << 22) : count * 4u);
+        if (dense && hi - lo < limit) {
+            if (span > remap->dense_capacity) {
+                u32* g = (u32*)realloc(remap->dense_gen, (size_t)span * sizeof(u32));
+                if (!g) goto hashed;
+                remap->dense_gen = g;
+                u32* v = (u32*)realloc(remap->dense_val, (size_t)span * sizeof(u32));
+                if (!v) goto hashed;
+                remap->dense_val = v;
+                memset(remap->dense_gen, 0, (size_t)span * sizeof(u32));
+                remap->dense_capacity = span;
+                remap->dense_generation = 0;
+            }
+            if (++remap->dense_generation == 0) {
+                memset(remap->dense_gen, 0, (size_t)remap->dense_capacity * sizeof(u32));
+                remap->dense_generation = 1;
+            }
+            const u32 gen = remap->dense_generation;
+            u32 unique = 0;
+            for (u32 occurrence = 0; occurrence < count; occurrence++) {
+                const rsx_vertex_ref ref = refs[occurrence];
+                const u32 k = ref.vertex_id - lo;
+                if (remap->dense_gen[k] != gen) {
+                    remap->dense_gen[k] = gen;
+                    remap->dense_val[k] = unique;
+                    refs[unique] = ref;
+                    remap->occurrence_to_unique[occurrence] = unique;
+                    unique++;
+                } else {
+                    remap->occurrence_to_unique[occurrence] = remap->dense_val[k];
+                }
+            }
+            *unique_count = unique;
+            return 1;
+        }
+    }
+hashed:
     if (count > UINT_MAX / 2u)
         return 0;
     u32 slot_capacity = 16u;
@@ -461,7 +514,13 @@ int rsx_vertex_remap_build(
     }
 
     u32 unique = 0;
-    const u32 mask = remap->slot_capacity - 1u;
+    /* The table this draw needs (2x its references, a power of two), not the
+     * largest one ever allocated: once a big draw had grown the slots to
+     * millions, every small draw hashed across all of them, a cache miss per
+     * reference (rsx_vertex_remap_build was 13% of Heavenly Sword's Vulkan
+     * render thread). Slots past it keep their old generations, which never
+     * match the current one. */
+    const u32 mask = slot_capacity - 1u;
     for (u32 occurrence = 0; occurrence < count; occurrence++) {
         const rsx_vertex_ref ref = refs[occurrence];
         const u64 key = ((u64)ref.base_index << 32) | ref.vertex_id;
@@ -501,6 +560,8 @@ void rsx_vertex_remap_destroy(rsx_vertex_remap* remap)
         return;
     free(remap->occurrence_to_unique);
     free(remap->slots);
+    free(remap->dense_gen);
+    free(remap->dense_val);
     memset(remap, 0, sizeof(*remap));
 }
 

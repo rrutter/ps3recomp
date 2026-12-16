@@ -140,13 +140,49 @@ static volatile int s_flip_direct_pending = 0;
  * second to build its next frame here, then queues the flip, and a beat in
  * between that reported a flip made it take the new one for done. It then
  * rebuilt the command segment the walker was still waiting in. */
+/* GCM_WAITFLIP_AHEAD=<n> (default 0): cellGcmSetWaitFlip lets the guest run
+ * up to n flips ahead of the last completed one instead of waiting for the
+ * newest. On hardware the wait is a command the RSX executes; the PPU goes on
+ * building the next frame, held back only by command-buffer space. With n > 0
+ * a completion covers only the flips the drain has executed (s_flip_take_seq):
+ * the request each fifo marker answers is recorded when it is queued. */
+static int gcm_flip_ahead(void)
+{
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("GCM_WAITFLIP_AHEAD"); v = e ? atoi(e) : 0; if (v < 0) v = 0; }
+    return v;
+}
+static u32 s_fifo_flip_req[16];     /* request seq of fifo flip #k, at [(k - 1) & 15] */
+static u32 s_flip_take_seq;          /* request seq the last take completed */
+static volatile u32 s_flip_direct_cnt;   /* direct flips requested (ahead mode) */
+static u32 s_flip_direct_taken;          /* ... and completed */
+static u32 s_flip_direct_req[16];        /* request seq of direct flip #k, at [(k - 1) & 15] */
 static int gcm_flip_executed_take(void)
 {
     const u32 r = s_fifo_flips_reached;
-    if (r != s_fifo_flips_completed) { s_fifo_flips_completed = r; return 1; }
-    if (s_flip_direct_pending) { s_flip_direct_pending = 0; return 1; }
+    if (r != s_fifo_flips_completed) {
+        /* Ahead: one executed flip per completion, as a display shows one
+         * flip per refresh; the rest complete on the following ones. */
+        s_fifo_flips_completed = gcm_flip_ahead() ? s_fifo_flips_completed + 1 : r;
+        s_flip_take_seq = s_fifo_flip_req[(s_fifo_flips_completed - 1) & 15u];
+        return 1;
+    }
+    if (gcm_flip_ahead()) {
+        /* Direct flips, likewise one per completion. */
+        if (s_flip_direct_cnt != s_flip_direct_taken) {
+            s_flip_direct_taken++;
+            s_flip_direct_pending = 0;
+            s_flip_take_seq = s_flip_direct_req[(s_flip_direct_taken - 1) & 15u];
+            return 1;
+        }
+        return 0;
+    }
+    if (s_flip_direct_pending) { s_flip_direct_pending = 0; s_flip_take_seq = s_flip_req_seq; return 1; }
     return 0;
 }
+/* The request seq a completion marks done: all requested so far (the
+ * default), or with GCM_WAITFLIP_AHEAD only those the drain executed. */
+#define GCM_FLIP_DONE_SEQ() (gcm_flip_ahead() ? s_flip_take_seq : s_flip_req_seq)
 static int s_flip_pacing = -1;              /* PS3RECOMP_GCM_FLIP_PACING: -1 unread, 0 fixed, 1 adaptive */
 static void gcm_flip_adaptive_poll(void);   /* below */
 /* ponytail: fixed headroom, far above one frame's commands (Simpsons ~10 KB);
@@ -776,6 +812,23 @@ void cellGcmSetFlipMode(u32 mode)
     s_flip_mode = mode;
 }
 
+void ppu_gcm_pump(void);                              /* below */
+#ifdef _WIN32
+void* ppu_gcm_wait_pump(void (**pump)(void));         /* below */
+#endif
+/* GCM_WAITFLIP_PUMP=1 (opt-in until piloted): the wait below pumps the
+ * pending flip/vblank handlers itself, then sleeps on the pump event (Windows)
+ * instead of a flat 1 ms. Without it the status only turns DONE when some
+ * other guest thread reaches an HLE call or timer sleep and pumps, and the
+ * next 1 ms poll sees it (swarm q_gcm_fifo.md #1). Every HLE boundary already
+ * pumps, so a handler running here is what an HLE call would do anyway. */
+static int gcm_waitflip_pump(void)
+{
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("GCM_WAITFLIP_PUMP"); v = e && *e == '1'; }
+    return v;
+}
+
 /* NID: 0xC44D8F34 */
 void cellGcmSetWaitFlip(void)
 {
@@ -786,8 +839,20 @@ void cellGcmSetWaitFlip(void)
 #ifdef _WIN32
     __declspec(dllimport) void __stdcall Sleep(unsigned long);
 #endif  /* elsewhere: runtime/platform/win32_compat.h */
-    for (int i = 0; i < 64 && s_flip_status == CELL_GCM_FLIP_STATUS_WAITING; i++) {
+    const int pump = gcm_waitflip_pump();
+    const u32 ahead = (u32)gcm_flip_ahead();
+    for (int i = 0; i < 64 && s_flip_status == CELL_GCM_FLIP_STATUS_WAITING &&
+                    (u32)(s_flip_req_seq - s_flip_tick_seq) > ahead; i++) {
         if (s_flip_pacing != 0) gcm_flip_adaptive_poll();
+        if (pump) {
+            ppu_gcm_pump();
+            if (s_flip_status != CELL_GCM_FLIP_STATUS_WAITING) break;
+#ifdef _WIN32
+            void (*pf)(void);
+            HANDLE ev = (HANDLE)ppu_gcm_wait_pump(&pf);
+            if (ev) { WaitForSingleObject(ev, 1); continue; }
+#endif
+        }
         Sleep(1);
     }
     /* A flip still WAITING after the bound is left to the tick. Forcing DONE
@@ -883,6 +948,16 @@ static atomic_flag s_gcm_pumping = ATOMIC_FLAG_INIT;
  * polled wherever one may have become possible: after each drain, on the
  * beat, and while the guest waits on or polls the flip status. */
 #define GCM_FLIP_PERIOD_NS 16666667ull
+/* GCM_FLIP_PERIOD_US=<us> (measurement only): the display period adaptive
+ * pacing completes flips at. The guest's vblank clock (and so its game
+ * speed) is untouched; a shorter period lets a bench see frame rates above
+ * the 60 Hz cap. Default one 60 Hz period. */
+static u64 gcm_flip_period_ns(void)
+{
+    static u64 v = 0;
+    if (!v) { const char* e = getenv("GCM_FLIP_PERIOD_US"); v = e && atoi(e) > 0 ? (u64)atoi(e) * 1000ull : GCM_FLIP_PERIOD_NS; }
+    return v;
+}
 static int s_flip_done_any;
 static u64 s_flip_done_ns;
 static unsigned long long s_flip_adaptive_completions;
@@ -902,9 +977,9 @@ static void gcm_flip_adaptive_poll(void)
     if (!gcm_flip_adaptive()) return;
     const u64 now = s_flip_clock();
     FLIP_LOCK();
-    const int due = !s_flip_done_any || now - s_flip_done_ns >= GCM_FLIP_PERIOD_NS;
+    const int due = !s_flip_done_any || now - s_flip_done_ns >= gcm_flip_period_ns();
     const int complete = due && s_flip_status == CELL_GCM_FLIP_STATUS_WAITING && gcm_flip_executed_take();
-    if (complete) { s_flip_tick_seq = s_flip_req_seq; s_flip_done_ns = now; s_flip_done_any = 1; }
+    if (complete) { s_flip_tick_seq = GCM_FLIP_DONE_SEQ(); s_flip_done_ns = now; s_flip_done_any = 1; }
     FLIP_UNLOCK();
     if (!complete) return;
     GCM_PENDING_SET(2);
@@ -947,7 +1022,7 @@ void cellGcm_request_tick(void)
      * are unaffected. The completion is stamped with the flip requested last
      * (see ppu_gcm_pump). */
     if (gcm_flip_executed_take()) {
-        FLIP_LOCK(); s_flip_tick_seq = s_flip_req_seq; s_last_flip_time = ps3_system_time_us(); FLIP_UNLOCK();
+        FLIP_LOCK(); s_flip_tick_seq = GCM_FLIP_DONE_SEQ(); s_last_flip_time = ps3_system_time_us(); FLIP_UNLOCK();
         GCM_PENDING_SET(3);
     } else {
         GCM_PENDING_SET(1);
@@ -1035,9 +1110,26 @@ void ppu_gcm_pump(void)
                    fprintf(stderr, "[gcm-pump] calls=%u vblank=%u flip=%u vcount=%u%c",
                            calls, nv, nf, s_vblank_count, 10); } }
     if ((p & 1) && s_vblank_handler_opd && g_ps3_guest_caller) {
+        /* GCM_VBLANK_CATCHUP=1: one handler call per vblank that passed since
+         * the last delivery (at most 4 per pump), not one per pump. Delivery
+         * waits for a guest thread to reach an HLE call or a timer sleep, so
+         * ticks coalesce: Heavenly Sword's handler, which paces its frames and
+         * counts the vblanks that become its time step, ran ~44 times a second
+         * at a 60 Hz ticker. */
+        static int catchup = -1;
+        if (catchup < 0) { const char* e = getenv("GCM_VBLANK_CATCHUP"); catchup = e && *e == '1'; }
+        static u32 s_vblank_delivered;
+        u32 n = 1;
+        if (catchup) {
+            n = s_vblank_count - s_vblank_delivered;
+            if (n > 4) { s_vblank_delivered = s_vblank_count - 4; n = 4; }
+            if (!n) n = 1, s_vblank_delivered = s_vblank_count - 1;
+        }
         ydkj_restore_handler_opd(s_vblank_handler_opd, s_vblank_handler_code);
-        g_ps3_guest_caller(s_vblank_handler_opd, (uint64_t)s_vblank_count,
-                           0, 0, 0, 0, 0, 0, 0);
+        for (u32 i = 0; i < n; i++) {
+            const u32 cnt = catchup ? ++s_vblank_delivered : s_vblank_count;
+            g_ps3_guest_caller(s_vblank_handler_opd, (uint64_t)cnt, 0, 0, 0, 0, 0, 0, 0);
+        }
     }
     if (p & 2) {
         /* Delivery waits for a guest thread to reach an HLE call or a timer
@@ -1086,7 +1178,7 @@ void cellGcmTickFlip(void)
      * not happened yet. */
     FLIP_LOCK();
     const int waiting = s_flip_status == CELL_GCM_FLIP_STATUS_WAITING && gcm_flip_executed_take();
-    if (waiting) { s_flip_tick_seq = s_flip_req_seq; s_last_flip_time = ps3_system_time_us(); }
+    if (waiting) { s_flip_tick_seq = GCM_FLIP_DONE_SEQ(); s_last_flip_time = ps3_system_time_us(); }
     FLIP_UNLOCK();
     if (waiting) GCM_PENDING_SET(2);
 }
@@ -1455,7 +1547,11 @@ static void nv3089_blit(void)
                   memcpy(dbase + (u64)nv309e_swz(x, y, l2w, l2h) * 4,
                          srow + (u32)(su >> 20) * 4, 4);
               }
-          } }
+          }
+          /* raw stores no table sees: tell the software write watch (vm_swatch.h) */
+          { extern void vm_swatch_note(uint32_t ea, uint32_t len);
+            const u64 nb = ((u64)1 << ((l2w + l2h) & 63u)) * 4u, room = 0x100000000ull - dst2;
+            vm_swatch_note(dst2, (uint32_t)(nb < room ? nb : room - 1u)); } }
         { static int _n = 0; static int cap = -1;
           if (cap < 0) { const char* e = getenv("NV3089_DBG"); cap = e ? atoi(e) : 0; }
           if (cap && _n < cap) { _n++;
@@ -2157,7 +2253,10 @@ void cellGcm_ref_on_poll(void)
         return;
     if (!s_freq.QuadPart) QueryPerformanceFrequency(&s_freq);
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
-    LONGLONG min_gap = s_freq.QuadPart / 5000;          /* ~200us */
+    /* GCM_REF_PACE_US=<us> (default 200): the gap. */
+    static long long pace_us = -1;
+    if (pace_us < 0) { const char* e = getenv("GCM_REF_PACE_US"); pace_us = e ? atoll(e) : 200; }
+    LONGLONG min_gap = s_freq.QuadPart * pace_us / 1000000;
     int dry = 0;
     if (now.QuadPart - s_last_pub >= min_gap) {
         gcm_ref_publish_one();
@@ -2294,6 +2393,40 @@ static void wprof_note_walker(void) {}
 /* Host thread that last walked the FIFO, for PS3_SAMPLE_DRAIN. */
 volatile unsigned long g_gcm_drain_tid;
 
+/* QPC ticks spent walking the FIFO (decoding + drawing): the render thread's
+ * busy time, printed beside the frame rate (port main.cpp [fps] line). */
+volatile unsigned long long g_rsx_walker_busy_qpc;
+/* A table of its own for each on/off turn of a render switch (VK_SAME_STATE_AB): called by the render thread
+ * at the present where the turn changes, it prints the turn that just ended -- frames, frame rate and this
+ * thread's busy time a frame -- so every figure is purely on or purely off. tag NULL only sets the start. */
+static LARGE_INTEGER s_walk_t0; static volatile int s_walk_in;
+void gcm_rsx_turn_mark(const char* tag, int was_on, unsigned frames, unsigned long long draws)
+{
+    static LARGE_INTEGER f, t0; static unsigned long long b0;
+    LARGE_INTEGER t; QueryPerformanceCounter(&t);
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    const unsigned long long b = g_rsx_walker_busy_qpc + (s_walk_in ? (unsigned long long)(t.QuadPart - s_walk_t0.QuadPart) : 0ull);
+    if (tag && t0.QuadPart && frames && f.QuadPart) {
+        const double dt = (double)(t.QuadPart - t0.QuadPart) / (double)f.QuadPart;
+        const double busy_ms = (double)(b - b0) * 1000.0 / (double)f.QuadPart;
+        if (dt > 0.0)
+            fprintf(stderr, "[%s] turn %s: %u frames in %.3f s = %.2f FPS, render thread %.3f ms a frame (%.1f%% busy), %.0f draws a frame\n",
+                    tag, was_on ? "on" : "off", frames, dt, (double)frames / dt, busy_ms / (double)frames, busy_ms / (dt * 10.0),
+                    (double)draws / (double)frames);
+    }
+    t0 = t; b0 = b;
+}
+/* Per-second first-time shader work, printed with [fps] by the port: guest
+ * shaders translated to SPIR-V (a glslang run, not a cache hit) and engine
+ * pipelines created (a driver compile). */
+volatile unsigned long long g_rsx_spirv_translations, g_rsx_pipelines_created;
+/* Bumped wherever guest memory the RSX reads may have changed under it: each
+ * walk start (the game wrote before publishing put), each semaphore acquire
+ * (a producer released it after writing), every non-3D method (2D / copy
+ * engines write memory) and every label write. Between two bumps a range of
+ * guest memory the walker reads is unchanged, so its content hash can be
+ * reused (rsx_draw_engine.c eng_vc_range_hash). */
+volatile unsigned g_rsx_sync_epoch;
 void cellGcm_rsx_process_fifo(void)
 {
     wprof_note_walker();
@@ -2302,7 +2435,14 @@ void cellGcm_rsx_process_fifo(void)
     AcquireSRWLockExclusive(&s_gcm_fifo_lock);
     gcm_report_clock* rc = gcm_report_clock_get();
     if (rc->scale < 1.0) gcm_report_clock_drain_begin(rc, get_timestamp_ns());
+    LARGE_INTEGER busy_t0; QueryPerformanceCounter(&busy_t0);
+    s_walk_t0 = busy_t0; s_walk_in = 1;
+    g_rsx_sync_epoch++;
     gcm_rsx_process_fifo_unlocked();
+    g_rsx_sync_epoch++;
+    { LARGE_INTEGER busy_t1; QueryPerformanceCounter(&busy_t1);
+      s_walk_in = 0;
+      g_rsx_walker_busy_qpc += (unsigned long long)(busy_t1.QuadPart - busy_t0.QuadPart); }
     if (rc->scale < 1.0) gcm_report_clock_drain_end(rc, get_timestamp_ns());
     ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
     if (ft_t0) {
@@ -2328,6 +2468,16 @@ static int gcm_legacy_method_has_effect(u32 m)
     }
 }
 
+/* Every method gcm_3d_method below acts on while the legacy state is not live
+ * (it tests each by value): the sync points, the report address and read, and
+ * what rsx_process_method is still handed. For any other method it returns
+ * having done nothing. Keep in step with it. */
+static int gcm_3d_method_has_effect(u32 m)
+{
+    return m == 0x1D70u || m == 0x1D74u || m == 0x1800u || m == 0x50u || m == 0x1A8u ||
+           gcm_legacy_method_has_effect(m);
+}
+
 /* GCM_GET_EQ_PUT=1: see where get is published at the end of a pass. */
 static int gcm_get_eq_put(void)
 {
@@ -2346,7 +2496,13 @@ static int gcm_word_diag(void)
     if (on < 0)
         on = (getenv("GCM_SUBCH7") || getenv("GCM_OBJDBG") || getenv("GCM_SUBCH_GATE") || getenv("GCM_WORD_STATS") ||
               getenv("GCM_VAL_WATCH") || getenv("GCM_METHOD_HIST") || getenv("RSX_LIVE_FEED_DBG") ||
-              rsx_live_draw_enabled() || rsx_draw_engine_enabled()) ? 1 : 0;
+              rsx_live_draw_enabled() ||
+              /* The draw engine used to be listed here, which sent every
+               * word of the Vulkan build's method stream down the per-word
+               * diagnostic walk (an IO lookup and a row of debug checks per
+               * word). The fast path below now feeds the engine itself.
+               * GCM_ENGINE_SLOW_WALK=1 restores the old walk. */
+              (rsx_draw_engine_enabled() && getenv("GCM_ENGINE_SLOW_WALK"))) ? 1 : 0;
     return on;
 }
 
@@ -2359,6 +2515,10 @@ static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live, u3
     /* NV4097 back-end write / texture-read semaphore release: the label lands
      * inside rsx_process_method, so publish `get` past the command first, as
      * for NV406E RELEASE. */
+    if (m == 0x1D70u || m == 0x1D74u || m == 0x1800u || m == 0x50u) {
+        extern volatile unsigned g_rsx_sync_epoch;
+        g_rsx_sync_epoch++;                 /* a label / report / reference: a sync point */
+    }
     if ((m == 0x1D70u || m == 0x1D74u) && !gcm_get_eq_put())
         vm_write32(GCM_CONTROL_GUEST_ADDR + 4, end_off);
     /* #466: rsx_state feeds only the legacy vtable backend. With the draw
@@ -2862,6 +3022,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                         ps3_ft_span(PS3_FT_SEMA, 0, s_sema_offset, v, s_ft_sema_t0, ps3_ft_now());
                         s_ft_sema_t0 = 0;
                     }
+                    g_rsx_sync_epoch++;           /* semaphore traffic: a sync point */
                     if (m == 0x64u)      s_sema_offset = v;
                     else if (m == 0x6Cu) {
                         /* The RSX has fetched past a RELEASE before its
@@ -2914,6 +3075,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 s_fifo_getoff += 4 + count * 4;
                 continue;
             }
+            /* RSX_UPLOAD_RUN=0: the draw engine takes transform-program/constant
+             * runs word by word again (rsx_dispatch_upload_run does them in bulk) */
+            static int s_upload_run = -1;
+            if (s_upload_run < 0) { const char* e = getenv("RSX_UPLOAD_RUN"); s_upload_run = !(e && *e == '0'); }
             static int s1_2d = -1;
             if (s1_2d < 0) { const char* e = getenv("GCM_SUBCH1_2D"); s1_2d = e ? atoi(e) : 0; }
             /* A run of 3D methods inside one 1 MB IO page, with no per-word
@@ -2926,13 +3091,44 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 ((s_fifo_getoff + 4) >> 20) == ((s_fifo_getoff + count * 4) >> 20)) {
                 const u32 dea = gcm_io2ea(s_fifo_getoff + 4);
                 if (dea) {
-                    if (type == 0 && rsx_process_vp_run(&s_state, method, vm_base + dea, count)) {
+                    /* The draw engine gets every word, in order, ahead of the
+                     * 3D method -- as the per-word walk below does it. */
+                    static int eng = -1;
+                    if (eng < 0) eng = rsx_draw_engine_enabled();
+                    if (type == 0 && rsx_process_vp_run(legacy_state_live ? &s_state : NULL, method, vm_base + dea, count)) {
+                        if (eng && !(s_upload_run && rsx_draw_engine_upload_run((subch << 13) | method,
+                                                                                vm_base + dea, count)))
+                            for (u32 i = 0; i < count; i++)
+                                rsx_draw_engine_method((subch << 13) | (method + i * 4),
+                                                       vm_read32(dea + i * 4));
                         s_fifo_getoff += 4 + count * 4;
                         continue;
                     }
-                    for (u32 i = 0; i < count; i++)
-                        gcm_3d_method(&s_state, type == 0 ? method + i * 4 : method,
-                                      vm_read32(dea + i * 4), legacy_state_live, s_fifo_getoff + 4 + count * 4);
+                    /* RSX_PLAIN_RUN: a method that neither the engine nor
+                     * gcm_3d_method acts on beyond the register store has its
+                     * words stored by the engine in one call for the run of
+                     * them. The table is both sides' say. Not with the legacy
+                     * state live: gcm_3d_method then acts on every method. */
+                    static int plain_on = -1;
+                    static u8 plain_tab[0x2000u >> 2];
+                    if (plain_on < 0) {
+                        plain_on = eng ? rsx_draw_engine_plain_mode() : 0;
+                        for (u32 pm = 0; pm < 0x2000u; pm += 4u)
+                            plain_tab[pm >> 2] = (u8)(rsx_draw_engine_method_is_plain(pm) && !gcm_3d_method_has_effect(pm));
+                    }
+                    extern int g_rsx_cmd_off;       /* RSX_CMD_AB: an off turn */
+                    const int plain = plain_on && eng && !legacy_state_live && !g_rsx_cmd_off;
+                    for (u32 i = 0; i < count; i++) {
+                        const u32 mm = type == 0 ? method + i * 4 : method;
+                        if (plain && plain_tab[(mm & 0x1FFCu) >> 2]) {
+                            const u32 k = rsx_draw_engine_plain_run((subch << 13) | mm, type == 0 ? 4u : 0u,
+                                                                    vm_base + dea + i * 4, count - i, plain_tab);
+                            if (k) { i += k - 1u; continue; }
+                        }
+                        const u32 v = vm_read32(dea + i * 4);
+                        if (eng) rsx_draw_engine_method((subch << 13) | mm, v);
+                        gcm_3d_method(&s_state, mm, v, legacy_state_live, s_fifo_getoff + 4 + count * 4);
+                    }
                     s_fifo_getoff += 4 + count * 4;
                     continue;
                 }
@@ -3055,7 +3251,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                  * which is the macOS path under PS3RECOMP_RSX_ENGINE=dispatch.
                  * It wants the raw method with its subchannel bits for the
                  * same reason the live engine does, and masks them itself. */
-                if (wdiag) { static int eng = -1;
+                { static int eng = -1;
                   if (eng < 0) eng = rsx_draw_engine_enabled();
                   if (eng) rsx_draw_engine_method((subch << 13) | m, vm_read32(dea)); }
 
@@ -3087,7 +3283,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 } else if (subch == 0 || (subch == 1 && !s1_2d)) {
                     gcm_3d_method(&s_state, m, vm_read32(dea), legacy_state_live, s_fifo_getoff + 4 + count * 4);
                 } else
-                    gcm_2d_method(subch, m, vm_read32(dea));
+                    { g_rsx_sync_epoch++; gcm_2d_method(subch, m, vm_read32(dea)); }
                 }
             }
             s_fifo_getoff += 4 + count * 4;
@@ -3578,6 +3774,8 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
         gcm_set_current_display_buffer(bufferId);
         s_flip_pending = 1;   /* ticker: present BEFORE the next drain */
         s_flip_request_count++;
+        s_flip_direct_req[s_flip_direct_cnt & 15u] = s_flip_req_seq + 1;   /* the request made below */
+        s_flip_direct_cnt++;
         s_flip_direct_pending = 1;
     }
     /* Flip requested but not yet shown: a subsequent cellGcmSetWaitFlip blocks
@@ -3628,6 +3826,7 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
     const u32 end = vm_read32(ctx + 4), cur = vm_read32(ctx + 8);
     if (gcm_ea2io(cur) == 0xFFFFFFFFu) return 0;
     vm_write32(cur, GCM_FLIP_MARKER | bufferId);
+    s_fifo_flip_req[s_fifo_flips_queued & 15u] = s_flip_req_seq + 1;   /* the request this call makes next */
     s_fifo_flips_queued++;
     /* Wrap here, on the guest thread, once the ring is nearly used -- what the
      * SDK's buffer-full callback does. Otherwise the drain thread recycles it

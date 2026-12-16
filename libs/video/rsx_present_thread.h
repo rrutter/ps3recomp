@@ -100,6 +100,19 @@ static inline void rsx_present_thread_unsupported(const char *backend, const cha
 
 #if defined(_WIN32)
 
+/* The backends' show hooks time themselves with this even where the thread
+ * itself is unsupported (rsx_vulkan_backend.c's vk_pt_show). */
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+static inline uint64_t rsx_present_thread_now(void)
+{
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
+    return (uint64_t)((double)c.QuadPart * 1e9 / (double)f.QuadPart);
+}
+
 typedef struct rsx_present_thread rsx_present_thread;
 static inline rsx_present_thread *rsx_present_thread_create(const rsx_present_hooks *hooks, uint32_t depth)
 { (void)hooks; (void)depth; rsx_present_thread_unsupported("windows", "no POSIX threads"); return NULL; }

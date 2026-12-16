@@ -121,7 +121,14 @@ typedef struct rsx_dispatch_sink {
 struct rsx_dispatch {
     u32 regs[RSX_DSP_NUM_REGS];       /* register file: regs[method >> 2]   */
     u32 vp[RSX_DSP_VP_WORDS];         /* transform (vertex) program words   */
-    u32 constants[RSX_DSP_NUM_CONSTANTS][4]; /* vec4 f32 bit patterns       */
+    u32 vp_gen;                       /* bumped when a word of vp[] changes  */
+    /* vec4 f32 bit patterns. Four rows past the RSX's own are the draw
+     * engine's tail (viewport epilogue, point size): its vertex constant block
+     * is this array, uploaded without assembling a copy per draw. */
+    u32 constants[RSX_DSP_NUM_CONSTANTS + 4][4];
+    u32 constants_gen;   /* bumped on every write to constants[]: a consumer
+                          * that kept a copy at generation g still has the
+                          * current block while constants_gen == g          */
 
     rsx_dispatch_sink sink;
 
@@ -159,6 +166,10 @@ void rsx_dispatch_seed_transform_constants(rsx_dispatch* rsx, const u32* words, 
 
 /* Dispatch one register write. */
 void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg);
+/* 1 when all rsx_dispatch_method does for this method, whatever the argument
+ * and the state, is seen[method >> 2]++ and regs[method >> 2] = arg. */
+int  rsx_dispatch_method_is_plain(u32 method);
+int  rsx_dispatch_upload_run(rsx_dispatch* rsx, u32 method, const u8* be, u32 count);
 
 /* ---- decoded state getters -------------------------------------------- */
 

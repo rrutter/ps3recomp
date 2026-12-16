@@ -131,13 +131,19 @@ u32 rsx_texture_mip_chain(u32 rsx_fmt, u32 w, u32 h, u32 levels, u32 pitch,
     if (levels == 0) levels = 1;
     if (levels > RSX_MAX_TEXTURE_LEVELS) levels = RSX_MAX_TEXTURE_LEVELS;
 
+    /* A linear (pitched) texture keeps its pitch on every level, as RPCS3
+     * lays it out and as Heavenly Sword renders its mipmapped 64x64 FP16
+     * ambient cube (pitch 512 on all seven levels, face stride 0xFE00).
+     * Packing the lower levels at their own width put faces 1-5 of that cube
+     * at the wrong offsets. RSX_TEX_MIP_PITCH=0: the old packing. A swizzled
+     * texture (pitch 0) is unchanged. */
+    static int keep_pitch = -1;
+    if (keep_pitch < 0) { const char* e = getenv("RSX_TEX_MIP_PITCH"); keep_pitch = !(e && *e == '0'); }
     u32 mw = w, mh = h, off = 0, n = 0;
     while (n < levels) {
         rsx_tex_level* lv = &out[n];
         lv->w = mw; lv->h = mh; lv->offset = off;
-        /* Only level 0 has a pitch register; the rest are packed at their own
-         * width, as the live draw engine's texture_source_span walks them. */
-        rsx_texture_layout_pitched(rsx_fmt, mw, mh, n == 0 ? pitch : 0, &lv->tl);
+        rsx_texture_layout_pitched(rsx_fmt, mw, mh, (n == 0 || keep_pitch) ? pitch : 0, &lv->tl);
         off += lv->tl.face_bytes;
         n++;
         if (mw == 1 && mh == 1) break;   /* no level below 1x1 */

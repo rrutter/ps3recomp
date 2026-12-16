@@ -281,7 +281,8 @@ typedef struct rsx_state {
     int blend_enable;
     u32 blend_sfactor, blend_dfactor;
     u32 blend_equation;
-    u32 blend_color;
+    u32 blend_color;    /* NV4097_SET_BLEND_COLOR: A8R8G8B8, or R16/G16 on fp16 targets */
+    u32 blend_color2;   /* NV4097_SET_BLEND_COLOR2 (0x37C): B16/A16 on fp16 targets */
 
     /* Depth */
     int depth_test_enable;
@@ -350,6 +351,12 @@ typedef struct rsx_state {
     u32 begin_epoch;
     u32 index_array_offset;
     u32 index_array_dma;
+    /* NV4097_SET_RESTART_INDEX_ENABLE (0x1DAC) / _INDEX (0x1DB0): an index
+     * equal to restart_index ends the current strip/fan run. */
+    u32 restart_enable;
+    u32 restart_index;
+    /* NV4097_SET_SHADER_PACKER (0x1FEC): nonzero = framebuffer sRGB writes. */
+    u32 shader_packer;
 
     /* Shader state */
     /* RSX viewport transform (SET_VIEWPORT_OFFSET 0x0A20 / _SCALE 0x0A30,

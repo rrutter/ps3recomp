@@ -134,6 +134,11 @@ u32 rsx_fp_program_size(const u8* ucode, u32 max_bytes)
     return 0;
 }
 
+static int fp_instruction_has_constant(u32 w1, u32 w2, u32 w3);
+int rsx_fp_instruction_has_constant(u32 w1, u32 w2, u32 w3)
+{
+    return fp_instruction_has_constant(w1, w2, w3);
+}
 static int fp_instruction_has_constant(u32 w1, u32 w2, u32 w3)
 {
     return
@@ -510,6 +515,41 @@ u32 rsx_fp_texture_units(const u8* ucode, u32 max_bytes)
             off += 16;
         if (w0 & FP_END) break;
     }
+    return units;
+}
+
+/* rsx_fp_texture_units, and whether its walk reads exactly the slots that
+ * is_const (one byte per 16-byte slot, the structural walk's inline-constant
+ * marks) leaves as instructions: *agree = 1 when every slot this walk treats
+ * as an instruction is unmarked and every slot it skips as a constant is
+ * marked. Only then does the result depend on nothing but the instruction
+ * slots (what the draw engine's program memo compares). */
+u32 rsx_fp_texture_units_checked(const u8* ucode, u32 max_bytes, const u8* is_const, int* agree)
+{
+    u32 units = 0;
+    int ok = 1;
+    if (!ucode) { *agree = 0; return 0; }
+    u32 off = 0;
+    for (; off + 16 <= max_bytes;) {
+        const u32 w0 = rsx_fp_read_word(ucode + off);
+        const u32 w1 = rsx_fp_read_word(ucode + off + 4);
+        const u32 w2 = rsx_fp_read_word(ucode + off + 8);
+        const u32 w3 = rsx_fp_read_word(ucode + off + 12);
+        const u32 op = (w0 >> 24) & 63u;
+        if (is_const[off / 16u]) ok = 0;
+        if (!(w2 & FP_BRANCH) && (op == OP_TEX || op == OP_TXP ||
+            op == OP_TXB || op == OP_TXL || op == OP_TXD ||
+            op == OP_TEXBEM || op == OP_TXPBEM))
+            units |= 1u << ((w0 >> FP_TEX_UNIT_SHIFT) & 15u);
+        off += 16;
+        const int skip = !(w2 & FP_BRANCH) && ((w1 & 3u) == 2 || (w2 & 3u) == 2 || (w3 & 3u) == 2);
+        if (skip) {
+            if (off + 16 <= max_bytes && !is_const[off / 16u]) ok = 0;
+            off += 16;
+        } else if (off + 16 <= max_bytes && is_const[off / 16u] && !(w0 & FP_END)) ok = 0;
+        if (w0 & FP_END) break;
+    }
+    *agree = ok;
     return units;
 }
 
@@ -1166,7 +1206,21 @@ static int rsx_fp_decompile_internal(
             char m[5];
             dest_mask(w0, m);
 
-            const char* sat = (w0 & FP_OUT_SAT) ? " _v = saturate(_v);" : "";
+            /* RSX_FP_HALF_EMU=1 (experimental, off by default): an H-register
+             * destination holds fp16 on the RSX -- the result is rounded to
+             * half precision, values below the smallest normal half flush to
+             * 0 and the range clamps to +-65504 -- so a condition set from a
+             * tiny product reads zero there, nonzero in a float32 register. */
+            static int half_emu = -1;
+            if (half_emu < 0) { const char* e = getenv("RSX_FP_HALF_EMU"); half_emu = e && *e == '1'; }
+            const char* sat_only = (w0 & FP_OUT_SAT) ? " _v = saturate(_v);" : "";
+            char sat_buf[256];
+            snprintf(sat_buf, sizeof sat_buf, "%s%s", sat_only,
+                     (half_emu && dst_half)
+                         ? " _v = (abs(_v) < 6.103515625e-05) ? (float4)0 :"
+                           " clamp(f16tof32(f32tof16(_v)), -65504.0, 65504.0);"
+                         : "");
+            const char* sat = sat_buf;
             /* NV40 per-instruction result-scale modifier (SRC1 word bits
              * 28-30): 1/2/3 = *2/*4/*8, 5/6/7 = /2//4//8; applied to the
              * result BEFORE saturate (RPCS3 FragmentProgramDecompiler.cpp
@@ -1750,20 +1804,28 @@ int rsx_fp_extract_consts(const u8* ucode, u32 max_bytes, float* out, int max_ou
  * on their values, so including them in the pipeline key made it change every
  * time the title re-patched a constant -- which is exactly what thrashed the
  * cache. */
+/* Hash of a fragment program's code, its inline constants skipped (they are
+ * patched per draw and live in the constant buffer, not the shader). Runs
+ * once per draw, so it mixes whole 32-bit words rather than single bytes. */
+static inline u32 fp_word(const u8* p)
+{
+    u32 be = ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
+    return (be << 16) | (be >> 16);
+}
 u32 rsx_fp_code_hash(const u8* ucode, u32 max_bytes)
 {
     u32 h = 2166136261u;
     if (!ucode) return h;
     u32 off = 0;
     while (off + 16 <= max_bytes) {
-        u32 w0 = rsx_fp_read_word(ucode + off + 0);
-        u32 w1 = rsx_fp_read_word(ucode + off + 4);
-        u32 w2 = rsx_fp_read_word(ucode + off + 8);
-        u32 w3 = rsx_fp_read_word(ucode + off + 12);
-        for (u32 i = 0; i < 16; i++) { h ^= ucode[off + i]; h *= 16777619u; }
+        const u32 w0 = fp_word(ucode + off + 0), w1 = fp_word(ucode + off + 4);
+        const u32 w2 = fp_word(ucode + off + 8), w3 = fp_word(ucode + off + 12);
+        h = (h ^ w0) * 16777619u; h = (h ^ w1) * 16777619u;
+        h = (h ^ w2) * 16777619u; h = (h ^ w3) * 16777619u;
+        h ^= h >> 15;
         off += 16;
-        int is_branch = (w2 & FP_BRANCH) != 0;
-        int has_k = !is_branch &&
+        const int is_branch = (w2 & FP_BRANCH) != 0;
+        const int has_k = !is_branch &&
             ((((w1 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST) ||
              (((w2 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST) ||
              (((w3 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST));
@@ -1987,4 +2049,46 @@ int rsx_fp_decompile_buffered_color_ex(
 {
     return rsx_fp_decompile_internal(ucode, max_bytes, ctrl, tex_cube_mask, 0,
         1, NULL, gamma_masks, NULL, out, out_size, out_constant_count);
+}
+
+int rsx_fp_apply_point_sprite(char* hlsl, u32 capacity, u32 tc_mask)
+{
+    static const char member[] = "    [[vk::builtin(\"PointCoord\")]] float2 _rsx_pc : PCOORD;\n";
+    static const char repl[] = "float4(input._rsx_pc, 0.0, 1.0)";
+    if (!hlsl || !capacity || !(tc_mask & 0x3FFu)) return 0;
+    size_t len = strlen(hlsl);
+    /* worst case: every replaced name grows by (sizeof repl - sizeof "input.tc0") */
+    u32 uses = 0;
+    for (u32 n = 0; n < 10; n++) {
+        if (!((tc_mask >> n) & 1u)) continue;
+        char name[16]; snprintf(name, sizeof name, "input.tc%u", n);
+        for (const char* q = strstr(hlsl, name); q; q = strstr(q + 1, name))
+            if (!(q[strlen(name)] >= '0' && q[strlen(name)] <= '9')) uses++;
+    }
+    if (!uses) return 0;
+    const size_t grow = (sizeof member - 1) + (size_t)uses * (sizeof repl - 1);
+    if (len + grow + 1 > capacity) return -1;
+    char* ps = strstr(hlsl, "struct PSInput {");
+    char* end = ps ? strstr(ps, "};\n") : NULL;
+    if (!end) return -1;
+    /* the member, before PSInput's closing brace */
+    memmove(end + (sizeof member - 1), end, len - (size_t)(end - hlsl) + 1);
+    memcpy(end, member, sizeof member - 1);
+    len += sizeof member - 1;
+    /* the replaced reads */
+    for (u32 n = 0; n < 10; n++) {
+        if (!((tc_mask >> n) & 1u)) continue;
+        char name[16]; snprintf(name, sizeof name, "input.tc%u", n);
+        const size_t nl = strlen(name);
+        char* q = strstr(hlsl, name);
+        while (q) {
+            if (q[nl] >= '0' && q[nl] <= '9') { q = strstr(q + 1, name); continue; }
+            const size_t rl = sizeof repl - 1;
+            memmove(q + rl, q + nl, len - (size_t)(q - hlsl) - nl + 1);
+            memcpy(q, repl, rl);
+            len += rl - nl;
+            q = strstr(q + rl, name);
+        }
+    }
+    return 1;
 }

@@ -210,6 +210,13 @@ typedef struct rsx_draw_backend {
     void (*bind_pipeline)(void* user, u32 pipeline);
     void (*bind_vs_constants)(void* user, const void* data, u32 bytes);
     void (*bind_ps_constants)(void* user, const void* data, u32 bytes);
+    /* Optional, after bind_vs_constants: of the block's table of 512 transform
+     * constants (vp_c), the bound pipeline's vertex shader can read only the
+     * rows of the groups set in `groups`: bit g = rows [8g, 8g + 8). The rows
+     * after the table it always reads. A backend may leave the table's other
+     * rows unwritten in what it hands the GPU. groups 0, or no call: the
+     * whole table. */
+    void (*vs_constant_rows)(void* user, u64 groups);
     void (*bind_textures)(void* user, const u32* textures,
                           const rsx_be_sampler_desc* samplers, u32 mask);
     void (*bind_vertex_textures)(void* user, const u32* textures,
@@ -271,6 +278,25 @@ typedef struct rsx_draw_backend {
      * engine owns the returned handle and releases it with texture_release.
      * 0 rejects the consuming draw; NULL retains the legacy guest-upload route. */
     u32 (*color_snapshot)(void* user, u32 surface);
+    /* Optional. The same for the top-left w x h corner only: a texture that
+     * names a render target's address with a smaller size and the target's
+     * pitch reads just that corner (Heavenly Sword renders each comic panel
+     * into the corner of its full-size buffers). Same ordering and ownership
+     * as color_snapshot; NULL keeps sampling the whole target. */
+    u32 (*color_snapshot_rect)(void* user, u32 surface, u32 w, u32 h);
+
+    /* Optional resident geometry: GPU-visible memory the engine keeps
+     * converted vertices and indices in, so a draw whose conversion is cached
+     * uploads nothing. geom_alloc returns an offset and a CPU pointer to fill;
+     * geom_free may be called while earlier draws still read the range (the
+     * backend reuses it only once they are complete); draw_resident draws
+     * from offsets in that memory (index_count 0 = not indexed). All NULL
+     * keeps every draw on `draw`. */
+    int  (*geom_alloc)(void* user, u32 bytes, u32* out_offset, void** out_ptr);
+    void (*geom_free)(void* user, u32 offset, u32 bytes);
+    void (*draw_resident)(void* user, rsx_topology topology, u32 vertex_offset,
+                          u32 vertex_count, u32 stride, u32 index_offset,
+                          u32 index_count);
 
     /* Optional. 3D textures (SET_TEXTURE_FORMAT dimension 3, CONTROL3 depth):
      * a volume of `depth` slices per level, each slice one upload of decoded
@@ -350,6 +376,20 @@ void rsx_draw_engine_shutdown(void);
  * SPU-built command lists bind NV4097 to another subchannel would otherwise
  * write its state into the wrong register bank. */
 void rsx_draw_engine_method(u32 method, u32 arg);
+/* A transform-program/constant run of `count` big-endian words in one go;
+ * 0 = not such a run, feed it word by word. */
+int  rsx_draw_engine_upload_run(u32 method, const u8* be, u32 count);
+/* RSX_PLAIN_RUN (0 = off, the default until flown; 1 = on; 2 = on and checked).
+ * A "plain" method is one whose whole effect in the engine is the register
+ * store: rsx_draw_engine_method_is_plain. rsx_draw_engine_plain_run stores the
+ * leading words of a run that `plain` (a table of 0x800 bytes indexed by
+ * (method & 0x1FFC) >> 2, the caller's: it takes out what the caller itself
+ * acts on) marks, without a call per word, and returns how many it stored;
+ * 0 when the engine is not up. `method` as for rsx_draw_engine_method, below
+ * 0xE000; `step` 4 for an incrementing run, 0 for a non-incrementing one. */
+int  rsx_draw_engine_plain_mode(void);
+int  rsx_draw_engine_method_is_plain(u32 method);
+u32  rsx_draw_engine_plain_run(u32 method, u32 step, const u8* be, u32 count, const u8* plain);
 
 /* cellGcmSetDisplayBuffer, so the flip can resolve a buffer id to a surface
  * the engine has actually rendered rather than to whatever is bound. */

@@ -100,6 +100,13 @@ void rsx_vulkan_backend_present_finish(void);
  * reads the surface as it is now, this is what was shown. */
 u32  rsx_vulkan_backend_presented_center(void);
 
+/* On-screen frame-rate counter: from the next window present on, "fps FPS"
+ * in a small box in the top-left corner of the window's picture; fps < 0
+ * hides it. Drawn into the swapchain image only, after the frame's blit:
+ * the offscreen target, dumps, read-back screenshots and the centre pixel
+ * never see it. Never called = off (the default). Any thread. */
+void rsx_vulkan_backend_overlay_fps(int fps);
+
 /* The clear colour most recently set through the command stream, ARGB8888. */
 u32  rsx_vulkan_backend_debug_color(void);
 
@@ -114,6 +121,9 @@ u32  rsx_vulkan_backend_guest_draws(void);
  * backend and the device has the depthBounds feature (lavapipe in Mesa 25
  * does not). Valid after init. */
 int  rsx_vulkan_backend_depth_bounds(void);
+/* One picture of the next presented frame, written as a PPM to `path` ("[shot] n: path" on stderr).
+ * Any thread; a request made while one is pending is dropped. */
+void rsx_vulkan_backend_request_shot(const char* path);
 
 /* 1 when draws run the guest's own programs: the HLSL -> SPIR-V translator
  * was built (glslang found) and PS3RECOMP_VK_GUEST_PROGRAMS=1 opts in. Then

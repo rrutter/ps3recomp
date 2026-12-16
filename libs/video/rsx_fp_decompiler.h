@@ -148,6 +148,7 @@ typedef struct rsx_fp_shadow_desc {
 void rsx_fp_shadow_desc_from_texture(rsx_fp_shadow_desc* out, u32 format,
     u32 dimension, u32 cube, u32 mips, u32 filter, u32 address, u32 control0);
 u32 rsx_fp_texture_units(const u8* ucode, u32 max_bytes);
+u32 rsx_fp_texture_units_checked(const u8* ucode, u32 max_bytes, const u8* is_const, int* agree);
 int rsx_fp_decompile_buffered_shadow_ex(
     const u8* ucode, u32 max_bytes, u32 ctrl, u32 tex_cube_mask,
     const rsx_fp_shadow_desc shadow[16],
@@ -162,6 +163,8 @@ int rsx_fp_collect_constants(
 /* Canonical structural fragment-program hash. Instruction bytes and their
  * order are hashed; inline CONST payload bytes are skipped. Returns zero for
  * malformed input. */
+/* Whether an instruction (words 1..3) is followed by a 16-byte inline constant. */
+int rsx_fp_instruction_has_constant(u32 w1, u32 w2, u32 w3);
 u64 rsx_fp_structural_hash(const u8* ucode, u32 max_bytes, u64 seed);
 
 /* Hash the exact legacy HLSL literal spellings (%g) for a program while also
@@ -210,6 +213,14 @@ int rsx_fp_srgb_output_enabled(u32 packer, u32 ctrl, u32 color_format);
  * Returns 1, or -1 without mutation for malformed source/insufficient space.
  * Apply before alpha-test wrapping; disabled draws should skip this helper. */
 int rsx_fp_apply_srgb_output(char* hlsl, u32 capacity);
+
+/* Point sprites (NV4097_SET_POINT_SPRITE_CONTROL 0x1EE8: bit 0 enable, bits
+ * 8..15 the texture coordinates replaced). For a point draw with sprites on,
+ * every replaced input.tcN reads the position inside the sprite instead,
+ * float4(s, t, 0, 1), through a PointCoord built-in added to PSInput (glslang:
+ * [[vk::builtin("PointCoord")]]). Returns 1, 0 when nothing is replaced, or -1
+ * without mutation for malformed source/insufficient space. */
+int rsx_fp_apply_point_sprite(char* hlsl, u32 capacity, u32 tc_mask);
 
 /* Gamma metadata is a post-filter/post-remap RGBA lane mask, with formats
  * validated by rsx_texture_gamma_mask. EXP_TEX overrides gamma per fetch.

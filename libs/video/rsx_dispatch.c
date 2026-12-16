@@ -249,6 +249,7 @@ void rsx_dispatch_seed_transform_program(rsx_dispatch* rsx, const u32* words, u3
     if (count > RSX_DSP_VP_WORDS)
         count = RSX_DSP_VP_WORDS;
     memcpy(rsx->vp, words, count * sizeof(u32));
+    rsx->vp_gen++;
 }
 
 void rsx_dispatch_seed_transform_constants(rsx_dispatch* rsx, const u32* words, u32 count)
@@ -257,6 +258,7 @@ void rsx_dispatch_seed_transform_constants(rsx_dispatch* rsx, const u32* words, 
     if (count > max_words)
         count = max_words;
     memcpy(rsx->constants, words, count * sizeof(u32));
+    rsx->constants_gen++;
 }
 
 /* Every NV4097_SET_VERTEX_DATA* variant writes the same constant ("current")
@@ -311,6 +313,172 @@ static void vtx_const_fold(rsx_dispatch* rsx, u32 m, u32 arg)
     }
 }
 
+/* A FIFO run of transform-program or transform-constant words (the bulk of
+ * a frame's method words), done as rsx_dispatch_method would do them one by
+ * one -- same seen[] / regs[] / vp[] / constants[] writes, same generation
+ * bumps, same load-pointer steps, in order -- without its per-word range
+ * tests. `be` holds `count` big-endian words. Returns 0 (nothing done) for any
+ * other run, or with RSX_CONST_LOG set, and the caller goes word by word. */
+/* RSX_UPLOAD_ROWS=1 (0 = off, the default until flown): a transform-constant
+ * run goes a row (four words) at a step once it is row-aligned, and the
+ * generation counter is added to once for the run instead of once a word.
+ * The words land in the same places with the same values, and constants_gen
+ * ends where it ended before (one count per word stored). Word by word, the
+ * counter was a load, an add and a store through memory for every word: no
+ * store in the loop can be proven not to hit it. */
+int g_rsx_cmd_off;      /* RSX_CMD_AB: an off turn (the draw engine sets it once a frame) */
+static int upload_rows(void)
+{
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("RSX_UPLOAD_ROWS"); v = e ? atoi(e) : 0; if (v < 0 || v > 2) v = 0; }
+    return v && !g_rsx_cmd_off;
+}
+
+int rsx_dispatch_upload_run(rsx_dispatch* rsx, u32 method, const u8* be, u32 count)
+{
+    static int s_log = -1;
+    if (s_log < 0) s_log = getenv("RSX_CONST_LOG") ? 1 : 0;
+    method &= 0xFFFFC;
+    if (!count || s_log) return 0;
+    const u32 end = method + count * 4;
+    if (method >= M_VP_UPLOAD_INST && end <= M_VP_UPLOAD_INST + 32 * 4 && upload_rows()) {
+        /* The same for a transform-program run: an instruction (four words)
+         * at a step from a lane-0 word on, the load pointer and the generation
+         * kept in locals (neither is a register this run can write: the
+         * pointer is register 0x1E9C, the run is inside 0x0B80..0x0BFC).
+         * vp_gen still counts one per word whose value changed. */
+        u32* const regs = &rsx->regs[method >> 2];
+        u32* const seen = &rsx->seen[method >> 2];
+        u32 load = rsx->regs[M_VP_UPLOAD_FROM_ID >> 2];
+        u32 lane = ((method - M_VP_UPLOAD_INST) >> 2) & 3;
+        u32 i = 0, gen = 0;
+        while (i < count) {
+            if (lane == 0 && i + 4u <= count && load <= (RSX_DSP_VP_WORDS - 4u) / 4u) {
+                u32 r[4]; memcpy(r, be + i * 4, 16);
+                r[0] = __builtin_bswap32(r[0]); r[1] = __builtin_bswap32(r[1]);
+                r[2] = __builtin_bswap32(r[2]); r[3] = __builtin_bswap32(r[3]);
+                seen[i]++; seen[i + 1]++; seen[i + 2]++; seen[i + 3]++;
+                memcpy(&regs[i], r, 16);
+                u32* const v = &rsx->vp[load * 4u];
+                if (memcmp(v, r, 16)) {
+                    gen += (u32)(v[0] != r[0]) + (u32)(v[1] != r[1]) + (u32)(v[2] != r[2]) + (u32)(v[3] != r[3]);
+                    memcpy(v, r, 16);
+                }
+                load++;
+                i += 4u;
+                continue;
+            }
+            u32 arg; memcpy(&arg, be + i * 4, 4); arg = __builtin_bswap32(arg);
+            seen[i]++;
+            regs[i] = arg;
+            const u32 pos = load * 4 + lane;
+            if (pos < RSX_DSP_VP_WORDS && rsx->vp[pos] != arg) { rsx->vp[pos] = arg; gen++; }
+            if (lane == 3) load++;
+            lane = (lane + 1u) & 3u;
+            i++;
+        }
+        rsx->regs[M_VP_UPLOAD_FROM_ID >> 2] = load;
+        rsx->vp_gen += gen;
+        return 1;
+    }
+    if (method >= M_VP_UPLOAD_INST && end <= M_VP_UPLOAD_INST + 32 * 4) {
+        u32* load = &rsx->regs[M_VP_UPLOAD_FROM_ID >> 2];
+        for (u32 i = 0; i < count; i++) {
+            u32 arg; memcpy(&arg, be + i * 4, 4); arg = __builtin_bswap32(arg);
+            const u32 m = method + i * 4, idx = m >> 2;
+            rsx->seen[idx]++;
+            rsx->regs[idx] = arg;
+            const u32 lane = ((m - M_VP_UPLOAD_INST) >> 2) & 3;
+            const u32 pos = *load * 4 + lane;
+            if (pos < RSX_DSP_VP_WORDS && rsx->vp[pos] != arg) {
+                rsx->vp[pos] = arg;
+                rsx->vp_gen++;
+            }
+            if (lane == 3)
+                (*load)++;
+        }
+        return 1;
+    }
+    if (method == M_VP_UPLOAD_CONST_ID && end <= M_VP_UPLOAD_CONST + 32 * 4) {
+        u32 arg; memcpy(&arg, be, 4);
+        rsx_dispatch_method(rsx, method, __builtin_bswap32(arg));
+        method += 4; be += 4; count--;
+        if (!count) return 1;
+    }
+    if (method >= M_VP_UPLOAD_CONST && method + count * 4 <= M_VP_UPLOAD_CONST + 32 * 4 && upload_rows()) {
+        const u32 base_slot = rsx->regs[M_VP_UPLOAD_CONST_ID >> 2];
+        u32* const regs = &rsx->regs[method >> 2];
+        u32* const seen = &rsx->seen[method >> 2];
+        u32 word = (method - M_VP_UPLOAD_CONST) >> 2;
+        u32 i = 0, gen = 0;
+        for (; i < count && (word & 3u); i++, word++) {         /* up to the next row */
+            u32 arg; memcpy(&arg, be + i * 4, 4); arg = __builtin_bswap32(arg);
+            seen[i]++;
+            regs[i] = arg;
+            const u32 slot = base_slot + (word >> 2);
+            if (slot < RSX_DSP_NUM_CONSTANTS) { rsx->constants[slot][word & 3] = arg; gen++; }
+        }
+        for (; i + 4u <= count; i += 4u, word += 4u) {          /* whole rows */
+            u32 r[4]; memcpy(r, be + i * 4, 16);
+            r[0] = __builtin_bswap32(r[0]); r[1] = __builtin_bswap32(r[1]);
+            r[2] = __builtin_bswap32(r[2]); r[3] = __builtin_bswap32(r[3]);
+            seen[i]++; seen[i + 1]++; seen[i + 2]++; seen[i + 3]++;
+            memcpy(&regs[i], r, 16);
+            const u32 slot = base_slot + (word >> 2);
+            if (slot < RSX_DSP_NUM_CONSTANTS) { memcpy(rsx->constants[slot], r, 16); gen += 4u; }
+        }
+        for (; i < count; i++, word++) {                        /* the words left */
+            u32 arg; memcpy(&arg, be + i * 4, 4); arg = __builtin_bswap32(arg);
+            seen[i]++;
+            regs[i] = arg;
+            const u32 slot = base_slot + (word >> 2);
+            if (slot < RSX_DSP_NUM_CONSTANTS) { rsx->constants[slot][word & 3] = arg; gen++; }
+        }
+        rsx->constants_gen += gen;
+        return 1;
+    }
+    if (method >= M_VP_UPLOAD_CONST && method + count * 4 <= M_VP_UPLOAD_CONST + 32 * 4) {
+        const u32 base_slot = rsx->regs[M_VP_UPLOAD_CONST_ID >> 2];
+        for (u32 i = 0; i < count; i++) {
+            u32 arg; memcpy(&arg, be + i * 4, 4); arg = __builtin_bswap32(arg);
+            const u32 m = method + i * 4, idx = m >> 2;
+            rsx->seen[idx]++;
+            rsx->regs[idx] = arg;
+            const u32 word = (m - M_VP_UPLOAD_CONST) >> 2;
+            const u32 slot = base_slot + (word >> 2);
+            if (slot < RSX_DSP_NUM_CONSTANTS) {
+                rsx->constants[slot][word & 3] = arg;
+                rsx->constants_gen++;
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
+
+/* Read off rsx_dispatch_method below, test by test: keep the two in step. The
+ * draw engine's RSX_PLAIN_RUN=2 runs every method both ways and compares. */
+int rsx_dispatch_method_is_plain(u32 method)
+{
+    method &= 0xFFFFC;
+    if ((method >> 2) >= RSX_DSP_NUM_REGS) return 0;
+    /* vtx_const_fold: the ranges it acts in (it is called for more) */
+    if ((method >= 0x1500 && method < 0x1600) || (method >= 0x1880 && method < 0x1A00) ||
+        (method >= 0x1E40 && method < 0x1E80) || (method >= 0x0A80 && method < 0x0B00)) return 0;
+    /* a completed immediate position (the others are in the ranges above) */
+    if (method == 0x1C0C) return 0;
+    if (method >= M_VP_UPLOAD_INST && method < M_VP_UPLOAD_INST + 32 * 4) return 0;
+    if (method >= M_VP_UPLOAD_CONST && method < M_VP_UPLOAD_CONST + 32 * 4) return 0;
+    switch (method) {
+    case M_CLEAR_BUFFERS: case M_VERTEX_BEGIN_END: case M_INLINE_ARRAY:
+    case M_VB_VERTEX_BATCH: case M_VB_INDEX_BATCH:
+    case M_GCM_FLIP_HEAD_0: case M_GCM_FLIP_HEAD_1: case M_GCM_DRIVER_FLIP:
+        return 0;
+    default:
+        return 1;
+    }
+}
+
 void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
 {
     method &= 0xFFFFC;
@@ -359,8 +527,15 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
         const u32 lane = ((method - M_VP_UPLOAD_INST) >> 2) & 3;
         u32* load = &rsx->regs[M_VP_UPLOAD_FROM_ID >> 2];
         const u32 pos = *load * 4 + lane;
-        if (pos < RSX_DSP_VP_WORDS)
+        /* vp_gen marks a change of the program's contents (its one reader is
+         * the draw engine's analysis memo): bumped when a word changes, not on
+         * every upload -- the game re-uploads unchanged programs constantly,
+         * and the unconditional bump (outside the if, despite the indent)
+         * kept the memo missing (swarm q_rsx_draw_engine.md #3) */
+        if (pos < RSX_DSP_VP_WORDS && rsx->vp[pos] != arg) {
             rsx->vp[pos] = arg;
+            rsx->vp_gen++;
+        }
         if (lane == 3)
             (*load)++;
         return;
@@ -372,8 +547,10 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
     if (method >= M_VP_UPLOAD_CONST && method < M_VP_UPLOAD_CONST + 32 * 4) {
         const u32 word = (method - M_VP_UPLOAD_CONST) >> 2;
         const u32 slot = rsx->regs[M_VP_UPLOAD_CONST_ID >> 2] + (word >> 2);
-        if (slot < RSX_DSP_NUM_CONSTANTS)
+        if (slot < RSX_DSP_NUM_CONSTANTS) {
             rsx->constants[slot][word & 3] = arg;
+            rsx->constants_gen++;
+        }
         /* RSX_CONST_LOG=<lo>,<hi>: every transform-constant upload into that
          * slot range (first 400) -- what a shader's constants really were. */
         { static int lo = -2, hi = 0, n = 0;
