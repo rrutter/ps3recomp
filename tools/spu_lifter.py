@@ -520,6 +520,16 @@ class SPULifter:
         self.branch_targets: set[int] = set()
         self.unsupported: dict[str, int] = {}
         self.trace = trace
+        # --const-bi: a `bi` whose target register holds a value known at lift
+        # time (see _kc_update) branches straight to the lifted code instead of
+        # through the runtime resolver. _kc maps register -> preferred-slot
+        # value, valid from the last label of the function being lifted;
+        # _labels are that function's labels; _insn_at indexes the image.
+        self.const_bi = False
+        self._kc: dict[int, int] = {}
+        self._labels: set[int] = set()
+        self._insn_at: dict = {}
+        self.const_bi_sites = 0
         # Symbol prefix for all emitted spu_func_* / spu_recomp_register symbols.
         # Lets multiple lifted SPU images link into one binary without collisions
         # (every image otherwise exports spu_func_00000090 etc.). Empty = legacy.
@@ -571,12 +581,15 @@ class SPULifter:
         # for its interrupt handler (DMA-list stall-and-notify) never wakes. So
         # each merged chunk entry hands back to the drain when one is pending.
         merged_starts = {a for a in getattr(self, "func_starts", ()) if start < a < end}
+        self._labels = internal | merged_starts
+        self._kc = {}
         last_insn = None
         for insn in insns:
             if insn.addr < start or insn.addr >= end:
                 continue
             if insn.addr in internal or insn.addr in merged_starts:
                 func.body_lines.append(f"loc_{insn.addr:08X}:")
+                self._kc = {}       # another path may arrive here
             if insn.addr in merged_starts:
                 func.body_lines.append(
                     f"    if (ctx->int_enable && (ctx->event_status & ctx->event_mask)) "
@@ -590,6 +603,7 @@ class SPULifter:
                 if self.trace and insn.mnemonic not in _NO_RT_WRITE:
                     rt_idx = insn.raw & 0x7F
                     func.body_lines.append(f"    spu_trace_rt(ctx, {rt_idx});")
+            self._kc_update(insn)
             last_insn = insn
 
         # Fall-through chaining: if the final instruction does NOT unconditionally
@@ -626,6 +640,79 @@ class SPULifter:
 
         self.functions.append(func)
         return func
+
+    # ---- --const-bi: registers whose value is known at lift time ----
+    _CALLS = ("brsl", "brasl", "bisl", "bisled", "bislede", "bisledd")
+
+    def _kc_update(self, insn) -> None:
+        """Track the preferred-slot value of registers set from constants since
+        the last label: ila, il, ai on a known register, and ori rX,rY,0 copies.
+        Any other write forgets the register; a call forgets everything (the
+        callee may change any register)."""
+        mn, raw = insn.mnemonic, insn.raw
+        rt = raw & 0x7F
+        if mn in self._CALLS or mn in ("stop", "stopd"):
+            self._kc = {}
+            return
+        if mn == "ila":
+            self._kc[rt] = (raw >> 7) & 0x3FFFF
+            return
+        if mn == "il":
+            v = (raw >> 7) & 0xFFFF
+            self._kc[rt] = (v - 0x10000 if v & 0x8000 else v) & 0xFFFFFFFF
+            return
+        if mn in ("ai", "ori"):
+            ra = (raw >> 7) & 0x7F
+            i10 = (raw >> 14) & 0x3FF
+            i10 = i10 - 0x400 if i10 & 0x200 else i10
+            if ra in self._kc and (mn == "ai" or i10 == 0):
+                self._kc[rt] = (self._kc[ra] + (i10 if mn == "ai" else 0)) & 0xFFFFFFFF
+            else:
+                self._kc.pop(rt, None)
+            return
+        if mn not in _NO_RT_WRITE:
+            self._kc.pop(_dest_reg(insn), None)
+
+    def _getpc_jump(self, insn, func) -> str:
+        """`brsl $rL,A` (A = next insn) / A: `ai $rL,$rL,k` / A+4: `bi[de] $rL`:
+        the interrupt on/off idiom of the WWS job modules -- get the pc, step
+        past the bi, toggle interrupts. Emitted as: link and the ai, then
+        straight to A+k when nothing is pending; otherwise the link is set
+        again (undoing the ai) and A runs as before."""
+        a = insn.addr + 4
+        link_rt = insn.raw & 0x7F
+        i_ai, i_bi = self._insn_at.get(a), self._insn_at.get(a + 4)
+        if (i_ai is None or i_bi is None or self.reloc or link_rt == 0
+                or i_ai.mnemonic != "ai" or i_bi.mnemonic != "bi"
+                or (i_ai.raw & 0x7F) != link_rt or ((i_ai.raw >> 7) & 0x7F) != link_rt
+                or _reg(_ops(i_bi.operands)[0]) != str(link_rt)
+                or (a + 4) in self.link_return or (a + 4) in self.bi_r0_jump):
+            return ""
+        i10 = (i_ai.raw >> 14) & 0x3FF
+        i10 = i10 - 0x400 if i10 & 0x200 else i10
+        tgt = (a + i10) & 0x3FFFC
+        if tgt not in getattr(self, "func_starts", ()):
+            return ""
+        ied = ("ctx->int_enable = 1; " if i_bi.raw & 0x40000 else
+               "ctx->int_enable = 0; " if i_bi.raw & 0x80000 else "")
+        g = lambda i: f"ctx->gpr[{i}]"
+        self.const_bi_sites += 1
+        return (f"{g(link_rt)} = spu_link({self._pc(a)});\n"
+                f"    {self._translate(i_ai, func)}\n"
+                f"    if (SPU_CONST_BI_OK(ctx) && !(ctx->int_enable && (ctx->event_status & ctx->event_mask))) "
+                f"{{ {ied}SPU_DIRECT(ctx, {self._pc(tgt)}, {self.prefix}spu_func_{tgt:08X}); }}\n"
+                f"    {g(link_rt)} = spu_link({self._pc(a)}); {self._uncond_branch(a, func)}")
+
+    def _const_jump(self, tgt: int, func) -> str:
+        """Direct transfer to a lift-time-known `bi` target, or "" if the target
+        is not lifted code reachable that way (the resolver keeps it)."""
+        if self.reloc:
+            return ""
+        if func.start_addr <= tgt < func.end_addr and tgt in self._labels:
+            return f"goto loc_{tgt:08X};"
+        if tgt in getattr(self, "func_starts", ()):
+            return f"SPU_DIRECT(ctx, {self._pc(tgt)}, {self.prefix}spu_func_{tgt:08X});"
+        return ""
 
     def _pc(self, a: int) -> str:
         """A local-store address derived from the code's own placement: a constant, or
@@ -987,6 +1074,9 @@ class SPULifter:
             # landed back inside its own clear loop, running it with a stale count).
             # Treat it as: set the link, then fall through to addr+4.
             if tgt == addr + 4:
+                fast = self._getpc_jump(insn, func) if self.const_bi else ""
+                if fast:
+                    return fast
                 return f"{link} {self._uncond_branch(addr + 4, func)}"
             if tgt is not None:
                 self.call_targets.add(tgt)
@@ -1046,8 +1136,19 @@ class SPULifter:
                     return f"{_ied}SPU_RET_REG(ctx, {tgt_reg});"
                 return f"{_ied}SPU_RET(ctx);"
             # Computed indirect tail: set pc + trampoline to the dispatcher, unwind.
-            return (f"{_ied}ctx->pc = {g(tgt_reg)}._u32[0]; "
+            slow = (f"{_ied}ctx->pc = {g(tgt_reg)}._u32[0]; "
                     f"g_spu_trampoline_fn = spu_indirect_branch; return;")
+            # --const-bi: the target is known (`ila $r2,next / bid $r2`, the
+            # interrupt on/off toggles around DMA waits): jump there directly.
+            # The resolver's only other work for a lifted in-image target is
+            # the interrupt-return register restore, so a context with saved
+            # interrupt registers still takes it.
+            if self.const_bi and int(tgt_reg) in self._kc:
+                j = self._const_jump(self._kc[int(tgt_reg)] & 0x3FFFC, func)
+                if j:
+                    self.const_bi_sites += 1
+                    return f"{_ied}if (SPU_CONST_BI_OK(ctx)) {{ {j} }}\n    {slow}"
+            return slow
         # iret: interrupt return -> branch to the saved interrupt PC (SRR0).
         if mn == "iret":
             return (f"{_ied}ctx->pc = ctx->srr0; "
@@ -1263,6 +1364,11 @@ def main() -> None:
                         "by trampolines. Every chunk is still emitted and "
                         "registered on its own for indirect entry, so this only "
                         "changes speed, not which code can be reached.")
+    p.add_argument("--const-bi", action="store_true",
+                   help="Branch straight to lifted code from a `bi` whose target "
+                        "is known at lift time (ila/il/ai constants since the last "
+                        "label, and the brsl-next/ai/bid interrupt-toggle idiom) "
+                        "instead of through the runtime resolver.")
     p.add_argument("--reloc", action="store_true",
                    help="Position-independent code the title places at a different LS "
                         "address per load: lift once at --base, and offset every "
@@ -1415,6 +1521,8 @@ def main() -> None:
               f"(`bi $rN` where rN is a brsl/bisl link reg): "
               f"{', '.join(f'0x{a:X}' for a in sorted(lifter.link_return))}")
     lifter.func_starts = {s for s, e in bounds}  # for fall-through tail-call chaining
+    lifter.const_bi = args.const_bi
+    lifter._insn_at = {i.addr: i for i in insns}
     groups = {}
     if args.merge_chunks:
         seeds = {base}
@@ -1426,6 +1534,8 @@ def main() -> None:
               f"(--merge-chunks, max {args.max_group_insns} insns)")
     for s, e in bounds:
         lifter.lift_function(insns, s, groups.get(s, e))
+    if lifter.const_bi:
+        print(f"  {lifter.const_bi_sites} constant-target bi site(s) jump directly (--const-bi)")
 
     os.makedirs(args.output, exist_ok=True)
     hp = os.path.join(args.output, args.header_name)

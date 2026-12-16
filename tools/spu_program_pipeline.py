@@ -199,7 +199,8 @@ def build_programs(args, registry_writer):
                 want_ret = ('ALL' in ret_entries) or (name in ret_entries)
                 if want_ret:
                     command += ['--return-entries', '--merge-chunks']
-                elif getattr(args, 'merge_chunks', False):
+                elif getattr(args, 'merge_chunks', False) or any(
+                        name.startswith(m) for m in (getattr(args, 'merge_image', []) or [])):
                     command += ['--merge-chunks']
                 result = subprocess.run(command, capture_output=True, text=True)
                 (outdir / 'lift.log').write_text(result.stdout + result.stderr)
@@ -212,7 +213,15 @@ def build_programs(args, registry_writer):
                 starts = {s for s, _ in diagnostics['functions']}
                 if info['entry'] not in starts:
                     raise ValueError('lifter did not generate the ELF entry')
-                if any(not any(a <= s < e <= b for a, b in ranges) for s, e in diagnostics['functions']):
+                # Adjacent ranges are one span of code: a merged function (--merge-chunks)
+                # may run from one into the next (FMOD's 0x80-0x90 stub into the text at 0x90).
+                spans = []
+                for a, b in sorted(ranges):
+                    if spans and a <= spans[-1][1]:
+                        spans[-1][1] = max(spans[-1][1], b)
+                    else:
+                        spans.append([a, b])
+                if any(not any(a <= s < e <= b for a, b in spans) for s, e in diagnostics['functions']):
                     raise ValueError('generated function extends beyond executable ranges')
                 if (set(diagnostics['call_targets']) | set(diagnostics['branch_targets'])) - starts:
                     raise ValueError('direct branch/call targets lack generated function entries')

@@ -78,6 +78,28 @@ EXTRA_FUNCS = [a.strip() for a in
                os.environ.get("LBP_JOBMOD_EXTRA_FUNCS", "").split(",") if a.strip()]
 
 
+def module_extra_funcs(name):
+    """Entries for ONE module: $LBP_JOBMOD_EXTRA_FUNCS_<sha12>, where <sha12>
+    is the hash in the module's name (jobmod_<sha12>_e<entry>). An address
+    offered to every module seeds code_end in each that contains it, and in a
+    module where it is data that pulls the end into the data; an address a run
+    tied to one module belongs only to that module.
+
+    Needed when a routine past the computed code end is reached only through a
+    function pointer and has no link-register save for prologue_entries to
+    find (a leaf), or is called from code that only the lifter's own function
+    discovery finds: the lifter then emits a bare bounce for it and every call
+    runs in the SPU interpreter. Heavenly Sword: the anim module's chunked DMA
+    helper at LS 0x13C00, the army module's atomic-update helper at 0x12BB8 and
+    the water module's code from 0x70C8 to 0x7E9C (SPU_INTERP_STATS names the
+    entries). The per-module form is from erikomis/heavenly-sword-recomp's
+    toolkit patch (MIT), which found the same gap in the anim module."""
+    parts = name.split("_")
+    key = parts[1] if len(parts) > 1 else name
+    return [a.strip() for a in
+            os.environ.get(f"LBP_JOBMOD_EXTRA_FUNCS_{key}", "").split(",") if a.strip()]
+
+
 def manual_link_targets(raw, base=BASE):
     """Return targets built into the link register by hand:
         ila  $r0, off
@@ -152,6 +174,57 @@ def switch_table_sites(raw, base=BASE):
     return out
 
 
+def prologue_entries(raw, base=BASE):
+    """Function starts found by their stack-frame prologue.
+
+    A C++ job module calls much of its code only through function pointers
+    (virtual calls, callback tables built at run time), which no branch names,
+    so neither the lifter's discovery nor `reachable` ever finds it. Heavenly
+    Sword's two largest modules (0x1D000 bytes each) had nothing lifted past
+    LS 0x10114 although their code runs to ~0x20800; every job that called into
+    the rest ran in the SPU interpreter (~14M steps/s, half of each SPURS
+    worker), and the PPU spent 63% of the frame waiting for those jobs.
+
+    A non-leaf function saves the link register and opens its frame:
+        stqd $lr, 16($sp)   and   stqd $sp, -N($sp)  or  ai $sp, $sp, -N
+    within a few instructions of each other. Data that happens to decode as
+    one of these rarely decodes as both. The function starts after the
+    previous function's terminator (bi $lr, br, bra, iret) and any padding
+    (nop, lnop, branch hints) -- the prologue is not always its first
+    instruction."""
+    def word(off):
+        return struct.unpack_from(">I", raw, off)[0]
+
+    def is_sp_frame(w):
+        rt, ra, i10 = w & 0x7F, (w >> 7) & 0x7F, (w >> 14) & 0x3FF
+        return rt == 1 and ra == 1 and bool(i10 & 0x200) and (w >> 24) in (0x24, 0x1C)  # stqd / ai
+
+    def is_terminator(w):
+        op9, op11 = w >> 23, w >> 21
+        return (w == 0x35000000 or op9 in _RELATIVE_JUMP or op9 in _ABSOLUTE_JUMP
+                or op11 == 0x1AA)                                                       # bi $lr, br, bra, iret
+
+    def is_padding(w):
+        return w in (0x40200000, 0x00200000) or (w >> 25) in (0x08, 0x09) or (w >> 21) == 0x1AC
+
+    out = set()
+    for off in range(0x30, len(raw) - 32, 4):
+        if word(off) != 0x24004080:                                  # stqd $lr, 16($sp)
+            continue
+        if not any(is_sp_frame(word(o)) for o in range(max(0x30, off - 32), off + 32, 4)):
+            continue
+        start = None
+        for back in range(off - 4, max(0x2C, off - 4 * 64), -4):
+            if is_terminator(word(back)):
+                start = back + 4
+                break
+        if start is None:
+            continue                                                 # no terminator near: not trusted
+        while start < off and is_padding(word(start)):
+            start += 4
+        out.add(base + start)
+    return sorted(out)
+
 
 def module_base(raw):
     """The LS address the module is linked for. The header carries it at +0x28,
@@ -210,7 +283,8 @@ def module_code_end(raw, name, base=BASE):
     it lifts lies inside the registered span."""
     hi = min(base + len(raw), CODE_END.get(name, base + len(raw)))
     seeds = {base + struct.unpack_from(">I", raw, 0x10)[0], base + 0x30}
-    seeds |= {int(a, 0) for a in EXTRA_FUNCS}
+    seeds |= {int(a, 0) for a in EXTRA_FUNCS + module_extra_funcs(name)}
+    seeds |= set(prologue_entries(raw, base))
     derived = manual_link_sites(raw, base) + switch_table_sites(raw, base)
     while True:
         seen = reachable(raw, seeds, hi, base)
@@ -223,10 +297,11 @@ def module_code_end(raw, name, base=BASE):
     return max(seen) + 4
 
 
-def module_seeds(raw, base=BASE):
+def module_seeds(raw, base=BASE, name=""):
     """Extra function entries offered to the lifter for one module."""
     # Only offer addresses that fall inside THIS module's image.
-    inside = [a for a in EXTRA_FUNCS if base <= int(a, 0) < base + len(raw)]
+    inside = [a for a in EXTRA_FUNCS + module_extra_funcs(name)
+              if base <= int(a, 0) < base + len(raw)]
     # The module's first function starts right after the 0x30-byte header
     # (`4 ila | entry | size | 0 | 0 | C0DEC0DE | 0 | 0 | n`). Usually it is
     # reached by a branch and found anyway, but in two modules it is a bare
@@ -240,7 +315,11 @@ def module_seeds(raw, base=BASE):
     inside.append(hex(base + 0x30))
     inside += [hex(a) for a in manual_link_targets(raw, base)]
     inside += [hex(a) for a in switch_table_targets(raw, base)]
+    inside += [hex(a) for a in prologue_entries(raw, base)]
     return inside
+
+
+CONST_BI = False
 
 
 def lift_module(raw, name, outdir, tmp_elf, merge_chunks, code_end=None,
@@ -268,7 +347,9 @@ def lift_module(raw, name, outdir, tmp_elf, merge_chunks, code_end=None,
         cmd += ["--code-end", hex(end)]
     if merge_chunks:
         cmd += ["--merge-chunks"]
-    inside = module_seeds(raw, base)
+    if CONST_BI:
+        cmd += ["--const-bi"]
+    inside = module_seeds(raw, base, name)
     if code_end:
         inside = [a for a in inside if int(a, 0) < code_end]
     if inside:
@@ -349,7 +430,12 @@ def main():
                     help="Pass --merge-chunks to spu_lifter.py: each run of chunks "
                          "between call targets becomes one C function with gotos "
                          "instead of chunks linked by trampolines.")
+    ap.add_argument("--const-bi", action="store_true",
+                    help="Pass --const-bi to spu_lifter.py: a `bi` with a target "
+                         "known at lift time jumps straight to the lifted code.")
     args = ap.parse_args()
+    global CONST_BI
+    CONST_BI = args.const_bi
     OUTDIR  = args.out
     register_c = args.register or os.path.join(OUTDIR, "jobmods_register.c")
 

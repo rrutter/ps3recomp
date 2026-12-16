@@ -7,6 +7,13 @@ project(ps3recomp_runtime
     LANGUAGES C CXX
     DESCRIPTION "ps3recomp - Static recompilation runtime for PS3 games"
 )
+# MinGW (llvm-mingw, the player builder's compiler): the Windows 10 API, as the MSVC SDK default.
+if(MINGW)
+    add_compile_definitions(_WIN32_WINNT=0x0A00 WINVER=0x0A00)
+    # clang-cl (the gold build) has no errno from math functions, so sqrtf and friends
+    # stay single instructions; the GNU target's default would turn them into calls.
+    add_compile_options(-fno-math-errno)
+endif()
 
 # ---------------------------------------------------------------------------
 # Standards
@@ -188,12 +195,37 @@ if(WIN32)
         ole32       # COM for WASAPI audio
         bcrypt      # BCryptGenRandom for SSL RNG
     )
+    # MinGW ignores #pragma comment(lib): name what the sources pull in that way.
+    if(MINGW)
+        target_link_libraries(ps3recomp_runtime PUBLIC winmm synchronization d3d12 dxgi d3dcompiler)
+    endif()
 else()
+    # PS3RECOMP_NULL_HOST_IO: no SDL2 -- cellPad/cellAudio build without a host
+    # backend (a console build, or a headless compile check).
+    option(PS3RECOMP_NULL_HOST_IO "Build cellPad/cellAudio without a host backend (no SDL2)" OFF)
+    # The Vulkan backend's window: PS3RECOMP_VK_DISPLAY = VK_KHR_display (no SDL);
+    # PS3RECOMP_VK_STATIC_ICD = the driver is linked in (vk_icdGetInstanceProcAddr).
+    option(PS3RECOMP_VK_DISPLAY "Vulkan backend: direct-to-display surface, no SDL" OFF)
+    option(PS3RECOMP_VK_STATIC_ICD "Vulkan backend: statically linked driver" OFF)
+    if(PS3RECOMP_VK_DISPLAY)
+        target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_VK_DISPLAY=1)
+    endif()
+    if(PS3RECOMP_VK_STATIC_ICD)
+        target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_VK_STATIC_ICD=1)
+    endif()
+    if(PS3RECOMP_NULL_HOST_IO)
+        target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_NULL_HOST_IO=1)
+        set(SDL2_FOUND FALSE)
+        set(_ps3recomp_skip_sdl2 TRUE)
+    else()
+        find_package(SDL2 QUIET)
+    endif()
     # cellPad and cellAudio select their SDL2 backends unconditionally off
     # Windows (see PAD_BACKEND_SDL2 / AUDIO_BACKEND_SDL2), so SDL2 is required
     # here -- docs/BUILDING.md already lists it as the Linux/macOS dependency.
-    find_package(SDL2 QUIET)
-    if(SDL2_FOUND)
+    if(_ps3recomp_skip_sdl2)
+        message(STATUS "  SDL2:         skipped (PS3RECOMP_NULL_HOST_IO)")
+    elseif(SDL2_FOUND)
         if(TARGET SDL2::SDL2)
             target_link_libraries(ps3recomp_runtime PRIVATE SDL2::SDL2)
         else()
@@ -388,6 +420,47 @@ if(PS3RECOMP_RSX_VULKAN)
         set(PS3RECOMP_SPIRV_TRANSLATION ON)
         message(STATUS "  Vulkan:       guest programs available (glslang ${glslang_VERSION}); "
                        "opt in with PS3RECOMP_VK_GUEST_PROGRAMS=1")
+    elseif(MSVC AND DEFINED ENV{VULKAN_SDK} AND EXISTS "$ENV{VULKAN_SDK}/Lib/glslang.lib")
+        # The LunarG Windows SDK ships glslang's libraries, but its SPIRV-Tools
+        # CMake package resolves them under Lib/cmake/lib (1.4.363: "references
+        # the file .../Lib/cmake/lib/SPIRV-Tools.lib but this file does not
+        # exist"), so glslang's config fails. Link the libraries directly.
+        set(_vksdk "$ENV{VULKAN_SDK}")
+        file(TO_CMAKE_PATH "${_vksdk}" _vksdk)
+        set_source_files_properties(
+            "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_spirv.cpp"
+            PROPERTIES COMPILE_DEFINITIONS PS3RECOMP_HAVE_SPIRV_TRANSLATION=1)
+        target_include_directories(ps3recomp_runtime PRIVATE "${_vksdk}/Include")
+        foreach(_l glslang glslang-default-resource-limits SPIRV MachineIndependent
+                   OSDependent GenericCodeGen SPIRV-Tools-opt SPIRV-Tools)
+            target_link_libraries(ps3recomp_runtime PRIVATE "${_vksdk}/Lib/${_l}.lib")
+        endforeach()
+        set(PS3RECOMP_SPIRV_TRANSLATION ON)
+        message(STATUS "  Vulkan:       guest programs available (glslang from ${_vksdk}/Lib); "
+                       "opt in with PS3RECOMP_VK_GUEST_PROGRAMS=1")
+    elseif(PS3RECOMP_GLSLANG_ROOT)
+        # A glslang built with the HLSL front end and installed by hand
+        # (HS-clean scripts/ps5/build_glslang.sh: the Linux and PS5 builds; no
+        # package to find there). Static libraries, linked directly.
+        set_source_files_properties(
+            "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_spirv.cpp"
+            PROPERTIES COMPILE_DEFINITIONS PS3RECOMP_HAVE_SPIRV_TRANSLATION=1)
+        target_include_directories(ps3recomp_runtime PRIVATE "${PS3RECOMP_GLSLANG_ROOT}/include")
+        set(_gl_libs)
+        foreach(_l glslang SPIRV glslang-default-resource-limits MachineIndependent OSDependent GenericCodeGen)
+            list(APPEND _gl_libs "${PS3RECOMP_GLSLANG_ROOT}/lib/lib${_l}.a")
+        endforeach()
+        target_link_libraries(ps3recomp_runtime PRIVATE ${_gl_libs})
+        # the names other targets (the shader tests) link by
+        if(NOT TARGET glslang::glslang)
+            add_library(glslang::glslang INTERFACE IMPORTED)
+            set_target_properties(glslang::glslang PROPERTIES
+                INTERFACE_LINK_LIBRARIES "${_gl_libs}"
+                INTERFACE_INCLUDE_DIRECTORIES "${PS3RECOMP_GLSLANG_ROOT}/include")
+            add_library(glslang::SPIRV INTERFACE IMPORTED)
+        endif()
+        set(PS3RECOMP_SPIRV_TRANSLATION ON)
+        message(STATUS "  Vulkan:       guest programs available (glslang from ${PS3RECOMP_GLSLANG_ROOT})")
     else()
         message(STATUS "  Vulkan:       glslang not found; guest programs unavailable")
     endif()

@@ -463,6 +463,7 @@ def collect_duff_targets(insns, code_start, code_end, window=12, span=64):
         reg = ops[0]
         link = None
         imm = 0
+        variable = False    # something besides `ai` wrote reg: a real ladder
         for j in range(idx - 1, max(-1, idx - 1 - window), -1):
             w = insns[j]
             wops = [t.strip() for t in w.operands.split(",") if t.strip()]
@@ -473,6 +474,8 @@ def collect_duff_targets(insns, code_start, code_end, window=12, span=64):
                 except ValueError:
                     break
                 continue
+            if wops and wops[0] == reg and w.mnemonic not in ("brsl", "brasl"):
+                variable = True     # (or a store of reg: conservative)
             if w.mnemonic in ("brsl", "brasl") and wops and wops[0] == reg:
                 try:
                     tgt = int(wops[-1], 0)
@@ -484,6 +487,16 @@ def collect_duff_targets(insns, code_start, code_end, window=12, span=64):
         if link is None or imm <= 0:
             continue
         base = link + imm
+        if not variable:
+            # `brsl $rX, .+4 / ai $rX, $rX, K / bi $rX` with nothing else
+            # added in is a constant jump, not a ladder: Sony's DMA helpers
+            # use it with K=8 to step over the `bi` itself. The target is
+            # exactly link+K. Seeding the span here split each following
+            # instruction into its own one-instruction function (60 per
+            # module: updateskin's whole DMA path, ~40 calls per DMA).
+            if code_start <= base < code_end:
+                targets.add(base)
+            continue
         for o in range(0, span + 4, 4):
             t = base + o
             if code_start <= t < code_end:
@@ -542,6 +555,34 @@ def collect_function_pointer_tables(buf, phs, code_start, code_end,
                 _flush(run); run = []
             i += 4
         _flush(run)
+    return targets
+
+
+def collect_init_table_targets(buf, shs, code_start, code_end, insns_by_addr):
+    """Static constructor / destructor tables: .ctors, .dtors, .init_array,
+    .fini_array.
+
+    The SPU C runtime walks .ctors from its entry point and calls each entry
+    through a register (`bisl $r0,$r4`); nothing else references a constructor,
+    so none of the code-scan seeders find it. collect_function_pointer_tables
+    needs a run of three pointers, and a .ctors with one or two entries (between
+    its -1 header and 0 terminator) is shorter than that.
+
+    Observed (Heavenly Sword's world-build SPU worker): .ctors at LS 0x25600 =
+    {-1, 0x1AD60, 0x1B3B8, 0}. Neither constructor was lifted; the worker's
+    first constructor call branched into unlifted code, the runtime ended the
+    job, its work was never posted, and the game waited for it forever.
+    """
+    names = (".ctors", ".dtors", ".init_array", ".fini_array")
+    targets = set()
+    for sh in shs:
+        if sh.get("name") not in names or sh.get("type") == 8:   # SHT_NOBITS: no file bytes
+            continue
+        data = buf[sh["off"]:sh["off"] + sh["size"]]
+        for i in range(0, len(data) - 3, 4):
+            w = int.from_bytes(data[i:i + 4], "big")
+            if (w & 3) == 0 and code_start <= w < code_end and w in insns_by_addr:
+                targets.add(w)
     return targets
 
 
@@ -653,6 +694,12 @@ def detect_functions(buf, base_override=None, verbose=True, raw=False):
     # hold a small constant cannot seed a bogus function.
     fptr_targets = collect_function_pointer_tables(
         buf, elf["phs"], code_start, code_end, insns_by_addr)
+    init_targets = collect_init_table_targets(
+        buf, elf["shs"], code_start, code_end, insns_by_addr)
+    if init_targets and verbose:
+        print(f"  {len(init_targets)} constructor/destructor table target(s): "
+              f"{', '.join(f'0x{a:X}' for a in sorted(init_targets))}")
+    fptr_targets |= init_targets
     for t in (collect_link_register_targets(insns)
               | collect_computed_branch_targets(insns)
               | collect_jump_table_targets(insns, code, code_start, code_end)
