@@ -10,9 +10,15 @@
 #include "../ps3_log.h"      /* ps3_log_verbose */
 #include <stdio.h>
 #include <time.h>
+/* timespec_get is C11; the PS5's libc lacks it. CLOCK_REALTIME is what TIME_UTC means. */
+#ifndef TIME_UTC
+#define TIME_UTC 1
+#define timespec_get(ts, base) (clock_gettime(CLOCK_REALTIME, (ts)) == 0 ? (base) : 0)
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include "ps3emu/log_first.h"
+#include "ps3emu/ps3_ftrace.h"   /* PS3_FTRACE task spans */
 #include "ps3emu/ps3_env_once.h"   /* ps3_env_once: each switch looked up once */
 #ifdef _WIN32
 #include <windows.h>
@@ -20,8 +26,8 @@
 #include <pthread.h>
 #include <errno.h>
 #include "../platform/win32_compat.h"   /* LONG, InterlockedExchange, Sleep */
-#include "spu_task_pool.h"              /* PS3RECOMP_SPU_TASK_POOL */
 #endif
+#include "spu_task_pool.h"              /* PS3RECOMP_SPU_TASK_POOL */
 #include "ps3emu/thread_name.h"
 
 static void spu_workload_report_miss(const char* path, uint64_t fp, uint32_t size,
@@ -346,7 +352,7 @@ int spu_workload_dispatch(const uint8_t* image, uint32_t image_size,
         return 0;
     }
 
-    fprintf(stderr,
+    if (ps3_log_verbose()) fprintf(stderr,
         "[spu_workload] dispatch HIT fp=0x%016llX entry=0x%05X args=0x%08X image=%d -> running\n",
         (unsigned long long)fp, entry, args_ea, image_id);
 
@@ -402,10 +408,40 @@ typedef struct {
     int                 have_r3;
     uint32_t            taskset_ea;   /* captured race-free at dispatch (globals get clobbered) */
     uint32_t            taskid;
-#ifndef _WIN32
+    unsigned long long  t_dispatch_us;  /* SPU_TASK_STATS: when the PPU dispatched it */
     spu_task_pool_item  pool_item;    /* PS3RECOMP_SPU_TASK_POOL hand-off */
-#endif
+    void*               free_next;    /* the job free list (spu_async_job_get / _put) */
 } spu_async_job;
+
+/* Finished jobs go back to a free list instead of free(): the PPU makes one per
+ * task (~280 a second in a Havok-heavy fight) and the task's thread freed it,
+ * a cross-thread free into the maker's heap arena -- on the PS5 those are
+ * dlmalloc arenas behind blocking locks. Workers push with a CAS; a maker takes
+ * the whole list at once into its own thread's list, so there is no ABA.
+ * SPU_JOB_POOL=0: malloc/free as before. */
+static spu_async_job* volatile s_job_free;
+static _Thread_local spu_async_job* t_job_free;
+static int spu_job_pool_on(void)
+{
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("SPU_JOB_POOL"); v = !(e && *e == '0'); }
+    return v;
+}
+static spu_async_job* spu_async_job_get(void)
+{
+    if (!t_job_free && spu_job_pool_on())
+        t_job_free = (spu_async_job*)__atomic_exchange_n(&s_job_free, NULL, __ATOMIC_ACQUIRE);
+    spu_async_job* j = t_job_free;
+    if (j) { t_job_free = (spu_async_job*)j->free_next; return j; }
+    return (spu_async_job*)malloc(sizeof(spu_async_job));
+}
+static void spu_async_job_put(spu_async_job* j)
+{
+    if (!spu_job_pool_on()) { free(j); return; }
+    spu_async_job* head = (spu_async_job*)__atomic_load_n(&s_job_free, __ATOMIC_RELAXED);
+    do j->free_next = head;
+    while (!__atomic_compare_exchange_n(&s_job_free, &head, j, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
 
 /* ---- Persistent per-taskset local store (LBP_PERSIST_LS) ------------------
  * Real SPURS time-multiplexes a taskset's tasks onto SPUs, saving/restoring a
@@ -642,7 +678,7 @@ static void spu_taskset_task_exited(uint32_t taskset_ea, uint32_t done_task)
     spu_coh_notify_write(taskset_ea);
     spu_lockline_unlock();
     for (int i = 0; i < n_start; i++) {
-        fprintf(stderr, "[taskset] start task %u of taskset 0x%08X elf=0x%08X "
+        if (ps3_log_verbose()) fprintf(stderr, "[taskset] start task %u of taskset 0x%08X elf=0x%08X "
                         "(after task %u exited)\n", start_t[i], taskset_ea, start_elf[i], done_task);
         g_ydkj_real_taskset_ea = taskset_ea; g_ydkj_real_taskid = start_t[i];
         spu_workload_dispatch_async(vm_base + start_elf[i], (uint32_t)start_sz[i], start_ctx[i]);
@@ -656,6 +692,19 @@ static void spu_taskset_task_exited(uint32_t taskset_ea, uint32_t done_task)
 void spu_taskset_start_pending(uint32_t taskset_ea)
 {
     if (taskset_ea) spu_taskset_task_exited(taskset_ea, 0xFFFFFFFFu);
+}
+
+/* The local store a per-dispatch task ran in, kept by its host thread for the
+ * next task instead of freed (SPU_LS_REUSE=0: calloc/free every task as before).
+ * The next task gets it cleared, exactly what calloc gave it. Saves a 256 KB
+ * allocation and free per task (~900 a second in a Havok-heavy fight): on the
+ * PS5 the heap is dlmalloc arenas behind blocking locks shared across threads. */
+static _Thread_local uint8_t* t_spare_ls;
+static int spu_ls_reuse_on(void)
+{
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("SPU_LS_REUSE"); v = !(e && *e == '0'); }
+    return v;
 }
 
 static void spu_async_run(spu_async_job* j)
@@ -680,6 +729,10 @@ static void spu_async_run(spu_async_job* j)
             fprintf(stderr, "[persist-ls] taskset=0x%08X task=%u image=%d %s\n",
                     j->taskset_ea, j->taskid, j->image_id,
                     ts_slot->loaded ? "REUSE (state retained)" : "first load"); fflush(stderr); }
+    } else if (t_spare_ls) {
+        ls = t_spare_ls;        /* owned by this run until it ends */
+        t_spare_ls = NULL;
+        memset(ls, 0, SPU_LS_SIZE);
     } else {
         ls = (uint8_t*)calloc(1, SPU_LS_SIZE);
     }
@@ -857,7 +910,7 @@ static void spu_async_run(spu_async_job* j)
                  * both audio tasks run task 1's descriptor). */
                 if (j->taskset_ea) {
                     spurs_pm_build_context(ls, j->taskset_ea, j->taskid, 0, 0);
-                    fprintf(stderr, "[taskset] built SpursTasksetContext image=%d "
+                    if (ps3_log_verbose()) fprintf(stderr, "[taskset] built SpursTasksetContext image=%d "
                             "taskset=0x%08X task=%u\n", j->image_id,
                             j->taskset_ea, j->taskid); fflush(stderr);
                 }
@@ -997,14 +1050,17 @@ static void spu_async_run(spu_async_job* j)
                   FILE* f = fopen(path, "wb");
                   if (f) { fwrite(ls, 1, SPU_LS_SIZE, f); fclose(f);
                       fprintf(stderr, "[spu_workload] wrote local store -> %s\n", path); } } }
-            fprintf(stderr, "[spu_workload] async image=%d RETURNED rc=%d "
+            if (ps3_log_verbose()) fprintf(stderr, "[spu_workload] async image=%d RETURNED rc=%d "
                     "(job ran to completion, did not loop)\n", j->image_id, rc);
             spu_serial_release();
             if (j->taskset_ea) spu_taskset_task_exited(j->taskset_ea, j->taskid);
         }
         /* Persistent LS is retained in its taskset slot for the next task; a
          * per-dispatch LS is freed. */
-        if (!ts_slot) free(ls);
+        if (!ts_slot) {
+            if (!t_spare_ls && spu_ls_reuse_on()) t_spare_ls = ls;
+            else free(ls);
+        }
     }
     if (ts_slot) {
 #ifdef _WIN32
@@ -1013,28 +1069,141 @@ static void spu_async_run(spu_async_job* j)
         pthread_mutex_unlock(&ts_slot->lock);
 #endif
     }
-    free(j);
+    spu_async_job_put(j);
+}
+
+/* SPU_TASK_STATS=1: every 10 s, per task image: tasks run, mean and max delay
+ * from dispatch to the task's thread starting, and mean/max run time. Says
+ * whether a PPU waiting on SPURS tasks waits for thread start-up or for work. */
+static int spu_task_stats_on(void)
+{ static int v = -1; if (v < 0) v = ps3_env_once("SPU_TASK_STATS") ? 1 : 0; return v; }
+extern unsigned long long ps3_qpc_us(void);
+#define SPU_TS_IMG 16
+static struct { int image_id; unsigned long long n, start_sum, start_max, run_sum, run_max,
+                 cyc, ib, lk, dma, dc, lj, llar, llfail; } s_ts[SPU_TS_IMG];
+#ifdef _WIN32
+static SRWLOCK s_tstat_lock = SRWLOCK_INIT;
+#else
+static pthread_mutex_t s_tstat_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
+static void spu_task_stats_add(int image_id, unsigned long long start_us, unsigned long long run_us,
+                               unsigned long long cyc, const unsigned long long cnt[7])
+{
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&s_tstat_lock);
+#else
+    pthread_mutex_lock(&s_tstat_lock);
+#endif
+    int k = 0;
+    for (; k < SPU_TS_IMG; k++) if (s_ts[k].n == 0 || s_ts[k].image_id == image_id) break;
+    if (k < SPU_TS_IMG) {
+        s_ts[k].image_id = image_id; s_ts[k].n++;
+        s_ts[k].start_sum += start_us; if (start_us > s_ts[k].start_max) s_ts[k].start_max = start_us;
+        s_ts[k].run_sum += run_us;     if (run_us > s_ts[k].run_max) s_ts[k].run_max = run_us;
+        s_ts[k].cyc += cyc; s_ts[k].ib += cnt[0]; s_ts[k].lk += cnt[1];
+        s_ts[k].dma += cnt[2]; s_ts[k].dc += cnt[3]; s_ts[k].lj += cnt[4]; s_ts[k].llar += cnt[5]; s_ts[k].llfail += cnt[6];
+    }
+    static unsigned long long last;
+    const unsigned long long now = ps3_qpc_us();
+    if (!last) last = now;
+    if (now - last >= 10000000ull) {
+        const double secs = (double)(now - last) / 1e6;
+        last = now;
+        for (int i = 0; i < SPU_TS_IMG && s_ts[i].n; i++) {
+            const double n = (double)s_ts[i].n;
+            fprintf(stderr, "[spu-task] image %d: %.0f/s, start delay mean %.0f us max %llu us, run mean %.0f us max %llu us"
+                    " | per task: %.0f kcycles, %.0f indirect, %.0f lookups, %.0f dma, %.0f drains, %.2f longjmp, %.0f getllar, %.0f putllc-fail\n",
+                    s_ts[i].image_id, n / secs,
+                    (double)s_ts[i].start_sum / n, s_ts[i].start_max,
+                    (double)s_ts[i].run_sum / n, s_ts[i].run_max,
+                    (double)s_ts[i].cyc / n / 1000.0, (double)s_ts[i].ib / n, (double)s_ts[i].lk / n,
+                    (double)s_ts[i].dma / n, (double)s_ts[i].dc / n, (double)s_ts[i].lj / n, (double)s_ts[i].llar / n, (double)s_ts[i].llfail / n);
+            s_ts[i].n = s_ts[i].start_sum = s_ts[i].start_max = s_ts[i].run_sum = s_ts[i].run_max = 0;
+            s_ts[i].cyc = s_ts[i].ib = s_ts[i].lk = s_ts[i].dma = s_ts[i].dc = s_ts[i].lj = s_ts[i].llar = s_ts[i].llfail = 0;
+        }
+    }
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&s_tstat_lock);
+#else
+    pthread_mutex_unlock(&s_tstat_lock);
+#endif
 }
 
 #ifdef _WIN32
-static DWORD WINAPI spu_async_thread(LPVOID p) {
+/* One task on the calling host thread: a fresh one (spu_async_thread) or a
+ * reused pool thread (PS3RECOMP_SPU_TASK_POOL). Everything per-task, including
+ * dropping this stack from the reservation sets, happens per call. */
+extern uint32_t spu_ft_task_begin(void);
+extern void spu_ft_task_end(uint32_t image_id, uint64_t t0);
+static void spu_async_task_body(void* p) {
     ps3_thread_name("spu job");
+    const uint32_t ft_img = (uint32_t)((spu_async_job*)p)->image_id;   /* p is freed by spu_async_run */
+    const uint64_t ft_t0 = spu_ft_task_begin() ? ps3_ft_now() : 0;
     /* Reserve handler headroom so a stack overflow in lifted SPU code (e.g. a
      * runaway brsl recursion) can actually reach the STACKOVERFLOW reporter
      * instead of killing the process silently with 0x80000001. */
     { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }
-    spu_async_run((spu_async_job*)p);
+    if (spu_task_stats_on()) {
+        spu_async_job* j = (spu_async_job*)p;
+        const int img = j->image_id;   /* j is freed by spu_async_run */
+        const unsigned long long t0 = ps3_qpc_us(), start = t0 - j->t_dispatch_us;
+        /* thread-local dispatch counters (spu_channels.c, spu_drain.c) start at 0
+         * on this fresh thread; the cycle time says computing vs waiting */
+        extern SPU_THREAD_LOCAL unsigned long long g_spu_cnt_ib, g_spu_cnt_lk, g_spu_cnt_dma, g_spu_cnt_dc, g_spu_cnt_lj, g_spu_cnt_llar, g_spu_cnt_llfail;
+        ULONG64 cyc0 = 0, cyc1 = 0;
+        QueryThreadCycleTime(GetCurrentThread(), &cyc0);
+        const unsigned long long c0[7] = { g_spu_cnt_ib, g_spu_cnt_lk, g_spu_cnt_dma, g_spu_cnt_dc, g_spu_cnt_lj, g_spu_cnt_llar, g_spu_cnt_llfail };
+        spu_async_run(j);
+        QueryThreadCycleTime(GetCurrentThread(), &cyc1);
+        const unsigned long long c1[7] = { g_spu_cnt_ib - c0[0], g_spu_cnt_lk - c0[1], g_spu_cnt_dma - c0[2],
+                                           g_spu_cnt_dc - c0[3], g_spu_cnt_lj - c0[4], g_spu_cnt_llar - c0[5], g_spu_cnt_llfail - c0[6] };
+        spu_task_stats_add(img, start, ps3_qpc_us() - t0, cyc1 - cyc0, c1);
+    } else
+        spu_async_run((spu_async_job*)p);
+    spu_ft_task_end(ft_img, ft_t0);
     /* Nothing on this stack may stay in the lock-line reserver set. */
     { ULONG_PTR lo, hi; GetCurrentThreadStackLimits(&lo, &hi);
       extern void spu_coh_forget_range(uintptr_t, uintptr_t);
       spu_coh_forget_range((uintptr_t)lo, (uintptr_t)hi);
       spu_mfc_forget_range((uintptr_t)lo, (uintptr_t)hi); }
-    return 0;
 }
+static DWORD WINAPI spu_async_thread(LPVOID p) { spu_async_task_body(p); return 0; }
+static void spu_async_pool_run(void* p) { spu_async_task_body(p); }
 #else
-static void* spu_async_thread(void* p) { spu_async_run((spu_async_job*)p); return NULL; }
+/* SPU_TASK_STATS on POSIX (the PS5): the same per-image report; "kcycles" is
+ * the task thread's CPU time in microseconds (CLOCK_THREAD_CPUTIME_ID), so
+ * run time minus it is time the task's thread was off the CPU. */
+extern uint32_t spu_ft_task_begin(void);
+extern void spu_ft_task_end(uint32_t image_id, uint64_t t0);
+static void spu_async_task_body_posix(void* p) {
+    const uint32_t ft_img = (uint32_t)((spu_async_job*)p)->image_id;
+    const uint64_t ft_t0 = spu_ft_task_begin() ? ps3_ft_now() : 0;
+    /* named once per host thread, as on Windows: the PS5 sampler (PS3_SAMPLE_THREADS
+     * "spu job") and the title's placement hook see the pool threads */
+    { static __thread int t_named; if (!t_named) { t_named = 1; ps3_thread_name("spu job"); } }
+    if (spu_task_stats_on()) {
+        spu_async_job* j = (spu_async_job*)p;
+        const int img = j->image_id;   /* j is freed by spu_async_run */
+        const unsigned long long t0 = ps3_qpc_us(), start = t0 - j->t_dispatch_us;
+        extern SPU_THREAD_LOCAL unsigned long long g_spu_cnt_ib, g_spu_cnt_lk, g_spu_cnt_dma, g_spu_cnt_dc, g_spu_cnt_lj, g_spu_cnt_llar, g_spu_cnt_llfail;
+        struct timespec a, b;
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &a);
+        const unsigned long long c0[7] = { g_spu_cnt_ib, g_spu_cnt_lk, g_spu_cnt_dma, g_spu_cnt_dc, g_spu_cnt_lj, g_spu_cnt_llar, g_spu_cnt_llfail };
+        spu_async_run(j);
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &b);
+        const unsigned long long c1[7] = { g_spu_cnt_ib - c0[0], g_spu_cnt_lk - c0[1], g_spu_cnt_dma - c0[2],
+                                           g_spu_cnt_dc - c0[3], g_spu_cnt_lj - c0[4], g_spu_cnt_llar - c0[5], g_spu_cnt_llfail - c0[6] };
+        const long long cpu_ns = (long long)(b.tv_sec - a.tv_sec) * 1000000000LL + (b.tv_nsec - a.tv_nsec);
+        spu_task_stats_add(img, start, ps3_qpc_us() - t0, cpu_ns > 0 ? (unsigned long long)cpu_ns : 0ull, c1);
+    } else
+        spu_async_run((spu_async_job*)p);
+    spu_ft_task_end(ft_img, ft_t0);
+}
+static void* spu_async_thread(void* p) { spu_async_task_body_posix(p); return NULL; }
+static void spu_async_pool_run(void* p) { spu_async_task_body_posix(p); }
+#endif
 
-/* PS3RECOMP_SPU_TASK_POOL=1 (opt-in, POSIX): run async SPU tasks on reused
+/* PS3RECOMP_SPU_TASK_POOL=1 (opt-in; POSIX and Windows): run async SPU tasks on reused
  * host threads instead of one new detached thread per task. Every task still
  * starts at once on a thread of its own (see spu_task_pool.h), so a task that
  * waits for another can never be queued behind it. Pool threads keep the
@@ -1054,8 +1223,22 @@ static int spu_task_pool_enabled(void)
     }
     return v;
 }
-static void spu_async_pool_run(void* p) { spu_async_run((spu_async_job*)p); }
+static void spu_task_pool_report(unsigned long long n)
+{
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&s_spu_task_pool.mu);
+#else
+    pthread_mutex_lock(&s_spu_task_pool.mu);
 #endif
+    fprintf(stderr, "[spu_workload] task pool: tasks=%llu reused=%llu created=%llu retired=%llu threads=%u\n",
+            n, s_spu_task_pool.reused, s_spu_task_pool.created,
+            s_spu_task_pool.retired, s_spu_task_pool.threads);
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&s_spu_task_pool.mu);
+#else
+    pthread_mutex_unlock(&s_spu_task_pool.mu);
+#endif
+}
 
 int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
                               uint32_t job_ea, uint32_t job_desc_size)
@@ -1607,6 +1790,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
                                 uint32_t args_ea)
 {
     if (!image || image_size == 0) return 0;
+    {   /* each one is a fresh host thread (unless the task pool is on): count them,
+         * a title that starts tasks steadily churns threads, which a console's
+         * fixed thread-library pool may not survive */
+        static unsigned long long n;
+        const unsigned long long k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
+        if (k <= 4 || (k & (k - 1)) == 0 || k % 1000 == 0)
+            fprintf(stderr, "[spu_async] dispatch #%llu (image %u bytes, args 0x%08X)\n", k, image_size, args_ea);
+    }
 
     uint64_t fp = spu_workload_fingerprint_cached(image, image_size);
     spu_lifted_entry_fn fn = NULL;
@@ -1641,10 +1832,11 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
         return 0;
     }
 
-    spu_async_job* j = (spu_async_job*)malloc(sizeof(*j));
+    spu_async_job* j = spu_async_job_get();
     if (!j) return 0;
     j->image = image; j->image_size = image_size; j->args_ea = args_ea;
     j->fn = fn; j->image_id = image_id;
+    j->t_dispatch_us = spu_task_stats_on() ? ps3_qpc_us() : 0;
     /* Capture the taskset+taskid NOW (PPU thread, right after cellSpursCreateTask
      * set the globals for THIS task). Reading them later in the async thread races
      * the next CreateTask overwriting the single-slot globals -- with two audio
@@ -1669,7 +1861,7 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
         if ((j->r3[0] >> 16) == 0x40) j->have_r3 = 1;   /* valid marker */
     }
 
-    fprintf(stderr,
+    if (ps3_log_verbose()) fprintf(stderr,
         "[spu_workload] dispatch HIT (async) fp=0x%016llX args=0x%08X image=%d -> spawning thread\n",
         (unsigned long long)fp, args_ea, image_id);
     if (args_ea) { extern uint8_t* vm_base; const uint8_t* c = vm_base + args_ea;
@@ -1703,6 +1895,15 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      * chains are deep host call chains with fat lifted frames -- a 1MB stack
      * blew the guard page (STATUS_GUARD_PAGE_VIOLATION 0x80000001, silent
      * process death) the moment the real decode path first executed. */
+    if (spu_task_pool_enabled()) {
+        if (!spu_task_pool_submit(&s_spu_task_pool, &j->pool_item, spu_async_pool_run, j)) {
+            free(j);
+            return 0;
+        }
+        const unsigned long long n = (unsigned long long)InterlockedIncrement64((LONG64*)&s_spu_task_pool_tasks);
+        if (n == 1 || n % 20000 == 0) spu_task_pool_report(n);
+        return 1;
+    }
     HANDLE th = CreateThread(NULL, 256u << 20, spu_async_thread, j,
                              STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (!th) { free(j); return 0; }
@@ -1718,13 +1919,7 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
             return 0;
         }
         const unsigned long long n = __atomic_add_fetch(&s_spu_task_pool_tasks, 1, __ATOMIC_RELAXED);
-        if (n == 1 || n % 2000 == 0) {
-            pthread_mutex_lock(&s_spu_task_pool.mu);
-            fprintf(stderr, "[spu_workload] task pool: tasks=%llu reused=%llu created=%llu retired=%llu threads=%u\n",
-                    n, s_spu_task_pool.reused, s_spu_task_pool.created,
-                    s_spu_task_pool.retired, s_spu_task_pool.threads);
-            pthread_mutex_unlock(&s_spu_task_pool.mu);
-        }
+        if (n == 1 || n % 2000 == 0) spu_task_pool_report(n);
         return 1;
     }
     pthread_t th;
@@ -1743,4 +1938,42 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
     pthread_detach(th);
 #endif
     return 1;
+}
+
+/* Freeze report: every SPURS taskset the runtime knows (its bitsets: running,
+ * ready, pending-ready, enabled, signalled, waiting -- 16 bytes each from +0)
+ * and every task parked in WAIT_SIGNAL. A main thread asleep on a Havok phase
+ * completion while tasks sit parked holding the work is the shape the RPCS3
+ * PS5 hunt convicted; this says which tasks and what each bitset shows. */
+void spu_taskset_dump(void)
+{
+    extern uint8_t* vm_base;
+    if (!vm_base) return;
+    static const char* names[6] = { "running", "ready", "pending", "enabled", "signalled", "waiting" };
+    const int n = __atomic_load_n(&s_n_tasksets, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; i++) {
+        const uint32_t ts = s_tasksets[i];
+        fprintf(stderr, "[tsdump] taskset 0x%08X:", ts);
+        for (int b = 0; b < 6; b++) {
+            const uint8_t* p = vm_base + ts + 16u * (uint32_t)b;
+            fprintf(stderr, " %s %02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X", names[b],
+                    p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15]);
+        }
+        for (int k = 0; k < TS_TRACK; k++)
+            if (s_ts_run[k].ea == ts) {
+                const uint8_t* r = s_ts_run[k].running;
+                fprintf(stderr, " host-running %02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X",
+                        r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15]);
+            }
+        fprintf(stderr, "\n");
+    }
+    const int hw = __atomic_load_n(&s_parked_hw, __ATOMIC_RELAXED);
+    fprintf(stderr, "[tsdump] parked count %d (slots used up to %d):", __atomic_load_n(&s_parked_count, __ATOMIC_RELAXED), hw);
+    for (int i = 0; i < hw && i < SPU_PARKED_MAX; i++) {
+        const uint64_t k = s_parked[i];
+        if (k) fprintf(stderr, " [ts 0x%08X task %u obj 0x%08X]", (uint32_t)(k >> 32), (unsigned)((uint32_t)k - 1u), s_parked_obj[i]);
+    }
+    fprintf(stderr, "\n[tsdump] wake latches:");
+    for (int i = 0; i < SPU_WAKE_LATCH_MAX; i++) if (s_wake_latch[i]) fprintf(stderr, " 0x%08X", s_wake_latch[i]);
+    fprintf(stderr, "\n");
 }

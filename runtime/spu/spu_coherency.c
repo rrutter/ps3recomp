@@ -12,8 +12,12 @@
  */
 
 #include <stdlib.h>
+#include <string.h>
 #include "spu_coherency.h"
 #include "spu_coh_bitmap.h"
+#include "spu_coh_pages.h"
+#include "../memory/vm_swatch.h"
+#include "../memory/vm_watch_hooks.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -32,7 +36,7 @@ extern "C" {
  * exclusion semantics, now shared. MSVC uses a bounded polite spin loop;
  * POSIX spins briefly and then parks on a mutex (see below).
  * ===========================================================================*/
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) || defined(__MINGW32__)   /* llvm-mingw: the same polite spin as the gold (clang-cl) build */
 #include <intrin.h>
 #include <windows.h>   /* SwitchToThread */
 static volatile long g_lockline = 0;
@@ -133,6 +137,17 @@ void spu_lockline_unlock(void) { if (pthread_mutex_unlock(&g_lockline)) abort();
 #define SPU_COH_BITMAP_SZ   (SPU_COH_LINES / 8)                 /* 4 MiB */
 
 static unsigned char s_coh_bitmap[SPU_COH_BITMAP_SZ];
+/* The lines an SPU has reserved, a subset of s_coh_bitmap and like it never
+ * cleared. The software write watch (vm_swatch.h, below) also marks lines in
+ * s_coh_bitmap and takes its marks off again; it may only clear a bit that is
+ * not set here. Written under the lock-line lock, as s_coh_bitmap is. */
+static unsigned char s_spu_bitmap[SPU_COH_BITMAP_SZ];
+static inline int spu_coh_spu_marked(uint32_t ea)
+{
+    const uint32_t line = ea >> SPU_COH_LINE_SHIFT;
+    return (__atomic_load_n(&s_spu_bitmap[line >> 3], __ATOMIC_RELAXED) >> (line & 7)) & 1;
+}
+static void spu_coh_swatch_store(uint32_t ea);
 
 /* g_spu_coh_bits (spu_coh_bitmap.h) stays NULL until the first GETLLAR
  * anywhere. That keeps the PPU fast path off the bitmap entirely for a title
@@ -250,6 +265,9 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
      * the bitmap byte. */
     uint32_t line = ea >> SPU_COH_LINE_SHIFT;
     const unsigned char bit = (unsigned char)(1u << (line & 7));
+    spu_coh_pages_mark(ea);   /* the page byte first: a store that sees the bit sees the byte */
+    if (!(s_spu_bitmap[line >> 3] & bit))       /* the SPU's own mark first: see spu_coh_reserve_fast */
+        __atomic_fetch_or(&s_spu_bitmap[line >> 3], bit, __ATOMIC_SEQ_CST);
     if (!(s_coh_bitmap[line >> 3] & bit))
         s_coh_bitmap[line >> 3] |= bit;
     if (!g_spu_coh_bits)
@@ -330,6 +348,25 @@ void spu_coh_unregister(spu_context* ctx)
     __atomic_store_n(&ctx->coh_listed, 0, __ATOMIC_RELAXED);
     spu_coh_live_end(ctx);
     spu_lockline_unlock();
+#if !defined(_WIN32)
+    /* The context's channel-wait lock and condition variable (ch_wait_lock /
+     * ch_wait_cv, the Win32 SRWLOCK / CONDITION_VARIABLE slots) are materialised
+     * lazily by the POSIX shim on the first spu_ch_wake: a heap pthread rwlock, and
+     * a heap mutex + cond. Nothing freed them, and a job context is transient (a
+     * stack local per SPURS task / job), so every Havok task leaked three thread-
+     * library objects -- ~50,000 tasks into a 1-1 fight the PS5's fixed
+     * ScePthread pool ran dry ("Internal Memory is running out") and the game froze
+     * or crashed (flights 59-62; flight 62's census: cond/rwlock/mutex 51,727 each
+     * from spu_ch_wake, never destroyed). The context is done here; a later use
+     * (a reused slot) materialises fresh ones. */
+    {
+        pthread_rwlock_t* l = (pthread_rwlock_t*)__atomic_exchange_n(&ctx->ch_wait_lock, NULL, __ATOMIC_ACQ_REL);
+        if (l) { pthread_rwlock_destroy(l); free(l); }
+        struct { pthread_mutex_t m; pthread_cond_t c; unsigned gen; }* cv =   /* win32_compat.h ps3_condvar */
+            (void*)__atomic_exchange_n(&ctx->ch_wait_cv, NULL, __ATOMIC_ACQ_REL);
+        if (cv) { pthread_cond_destroy(&cv->c); pthread_mutex_destroy(&cv->m); free(cv); }
+    }
+#endif
 }
 
 /* Drop every registered context that lies in [lo, hi) -- a host thread's
@@ -414,8 +451,10 @@ __attribute__((weak)) void ppu_resv_break_line(uint32_t ea) { (void)ea; }
  * always followed by that writer's notify, so the reservation is ended.
  *
  * Two preconditions keep every writer of the line on that right-hand side:
- *  - the line is already marked. Marks are never cleared, so every store path
- *    that checks spu_coh_is_reserved takes the notifier for this line.
+ *  - the line is already marked by an SPU (s_spu_bitmap). Those marks are never
+ *    cleared, so every store path that checks spu_coh_is_reserved takes the
+ *    notifier for this line. A mark of the software write watch alone does not
+ *    count: it can be taken off again.
  *  - ctx is already in s_coh_ctxs (coh_listed). The entry was added under the
  *    lock by an earlier GETLLAR of this same thread, so any writer whose
  *    critical section could overlap this read walks past it.
@@ -438,7 +477,7 @@ static inline int spu_coh_holds(const spu_context* c, uint32_t line)
 int spu_coh_reserve_fast(spu_context* ctx, uint32_t ea)
 {
     if (!ctx || !__atomic_load_n(&ctx->coh_listed, __ATOMIC_RELAXED) ||
-        !spu_coh_is_reserved(ea))
+        !spu_coh_spu_marked(ea))
         return 0;
     /* Retire any older reservation before retargeting it. The fence is what
      * the argument above rests on, and what orders the live count (raised
@@ -451,13 +490,59 @@ int spu_coh_reserve_fast(spu_context* ctx, uint32_t ea)
     return 1;
 }
 
+/* SPU_LLAR_CENSUS=1 (diagnostic): who writes reserved lines -- per (line, host
+ * caller, host thread), the notifies that found the line live. Top 12 / 2 s. */
+static void spu_coh_census(uint32_t line, void* caller)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("SPU_LLAR_CENSUS"); on = e && e[0] == '1'; }
+    if (!on) return;
+    enum { N = 512 };
+    static struct { uint32_t line; uintptr_t rva; unsigned long tid; unsigned long long n; } tab[N];
+    static volatile long lk; static unsigned long long win;
+    extern unsigned long long ps3_qpc_us(void);
+    static uintptr_t base;
+#ifdef _WIN32
+    if (!base) base = (uintptr_t)GetModuleHandleA(NULL);
+    const unsigned long tid = GetCurrentThreadId();
+#else
+    const unsigned long tid = 0;
+#endif
+    const uintptr_t rva = (uintptr_t)caller - base;
+    while (__atomic_exchange_n(&lk, 1, __ATOMIC_ACQUIRE)) {}
+    uint32_t h = ((line >> 7) ^ (uint32_t)rva * 40503u ^ (uint32_t)tid * 977u) * 2654435761u;
+    for (int k = 0; k < 32; k++) {
+        int i = (int)((h + k) & (N - 1));
+        if (!tab[i].n || (tab[i].line == line && tab[i].rva == rva && tab[i].tid == tid)) {
+            tab[i].line = line; tab[i].rva = rva; tab[i].tid = tid; tab[i].n++; break;
+        }
+    }
+    const unsigned long long t = ps3_qpc_us();
+    if (!win) win = t;
+    if (t - win >= 2000000) {
+        win = t;
+        for (int p = 0; p < 12; p++) {
+            int b = -1;
+            for (int i = 0; i < N; i++) if (tab[i].n && (b < 0 || tab[i].n > tab[b].n)) b = i;
+            if (b < 0) break;
+            fprintf(stderr, "[llar-w] line 0x%08X: %llu live-line writes from exe rva 0x%llX tid %lu\n",
+                    tab[b].line, tab[b].n, (unsigned long long)tab[b].rva, tab[b].tid);
+            tab[b].n = 0;
+        }
+        memset(tab, 0, sizeof tab);
+    }
+    __atomic_store_n(&lk, 0, __ATOMIC_RELEASE);
+}
+
 void spu_coh_notify_write_except(uint32_t ea, const void* self)
 {
     uint32_t line = ea & ~127u;
     ppu_resv_break_line(ea);
     spu_coh_writer_fence();
+    spu_coh_swatch_store(ea);   /* after the fence: the store is visible before the watch's epoch is read */
     spu_coh_wake_watches(line);
     if (spu_coh_live_idle(line)) return;   /* no SPU can hold this line now */
+    spu_coh_census(line, __builtin_return_address(0));
     for (unsigned i = 0; i < SPU_COH_PREFETCH; i++) spu_coh_prefetch_holder(i);
     for (unsigned i = 0; i < s_coh_n; i++) {
         spu_coh_prefetch_holder(i + SPU_COH_PREFETCH);
@@ -477,8 +562,10 @@ void spu_coh_notify_write(uint32_t ea)
     uint32_t line = ea & ~127u;
     ppu_resv_break_line(ea);
     spu_coh_writer_fence();
+    spu_coh_swatch_store(ea);   /* after the fence: the store is visible before the watch's epoch is read */
     spu_coh_wake_watches(line);
     if (spu_coh_live_idle(line)) return;   /* no SPU can hold this line now */
+    spu_coh_census(line, __builtin_return_address(0));
     for (unsigned i = 0; i < SPU_COH_PREFETCH; i++) spu_coh_prefetch_holder(i);
     for (unsigned i = 0; i < s_coh_n; i++) {
         spu_coh_prefetch_holder(i + SPU_COH_PREFETCH);
@@ -505,6 +592,329 @@ void spu_coh_notify_write(uint32_t ea)
     }
 }
 
+/* ===========================================================================
+ * The software write watch (runtime/memory/vm_swatch.h)
+ *
+ * A consumer that keeps something derived from guest memory (the RSX engine:
+ * the content hash of a vertex or index range) marks the range's lines in
+ * s_coh_bitmap, the table every guest store asks. A store to such a line takes
+ * the out-of-line path and ends in spu_coh_notify_write, like a store to a
+ * line an SPU reserved; there the line's page gets the current epoch. Whoever
+ * armed a range before that epoch reads it as written.
+ *
+ * State:
+ *   s_sw_bits     one bit per line: under the watch. Set by vm_swatch_arm and
+ *                 cleared by vm_swatch_service, both on the consumer's thread
+ *                 and under the lock-line lock; read by any store's report.
+ *   s_coh_bitmap  gets the same bit (so the store leaves the inline path), and
+ *                 g_spu_coh_pages the page's byte. vm_swatch_service clears the
+ *                 bitmap bit again unless s_spu_bitmap has it: a line an SPU
+ *                 reserved stays marked for good. Page bytes are never cleared
+ *                 (a flagged page only sends its stores to the exact line test).
+ *   s_sw_epoch    per 4 KiB page: s_sw_now when a write to a watched line of
+ *                 the page was last noted, or when its marks were taken off.
+ *   s_sw_now      bumped by every arm, under the lock.
+ *   s_sw_pending / s_sw_summary   pages (and 16 MiB regions) with a noted
+ *                 write whose marks are still to be taken off.
+ *
+ * Order. The writer: store the data, fence (the report's), read s_sw_now, store
+ * it as the page's epoch. vm_swatch_arm: set the bits, bump s_sw_now (a locked
+ * add), return; the consumer then reads the range. A write whose report read
+ * s_sw_now after the bump has an epoch >= the watch's and is seen. One whose
+ * report read it before the bump stored its data before that (the fence), so
+ * the consumer's read holds it. A store that tested the line before the bits
+ * were set and wrote after the consumer's read is the case the header names:
+ * the consumer reads again later before it believes the watch.
+ *
+ * A report runs with or without the lock-line lock held (not every HLE caller
+ * takes it), so it only uses atomics; the bitmaps are changed under the lock.
+ * ===========================================================================*/
+#define SW_PAGE_SHIFT   12
+#define SW_PAGES        (1u << (32 - SW_PAGE_SHIFT))
+#define SW_REGION_SHIFT 12                                  /* pages per summary byte: 4096 (16 MiB) */
+#define SW_REGIONS      (SW_PAGES >> SW_REGION_SHIFT)
+
+static const unsigned char* g_vm_swatch_bits;   /* s_sw_bits once the watch is on, else NULL */
+static unsigned char* s_sw_bits;
+static uint32_t*      s_sw_epoch;
+static unsigned char* s_sw_pending;
+static unsigned char  s_sw_summary[SW_REGIONS];
+static uint32_t s_sw_now = 1;
+static uint64_t s_sw_arms, s_sw_lines, s_sw_noted, s_sw_released, s_sw_sweeps;
+static ps3_vm_watch_hooks s_sw_prev;
+/* PS3RECOMP_VM_SWATCH_DEAF (the control of a proof run, never for play): 1 = the
+ * store reports are not noted, 2 = vm_swatch_note is not. A consumer in its
+ * check mode must then report the writes the watch missed. */
+static int s_sw_deaf;
+
+/* Set (to 1) by the port's lifted PPU sources when they note their vector,
+ * dcbz and raw element stores with vm_swatch_note (Heavenly Sword:
+ * port/ext/hs_mm_exp.h). Those stores ask no table, so without the note the
+ * watch would miss them. */
+#if defined(_MSC_VER)
+extern int ps3_ppu_vst_noted;
+int ps3_ppu_vst_noted_absent = 0;
+#pragma comment(linker, "/alternatename:ps3_ppu_vst_noted=ps3_ppu_vst_noted_absent")
+static int sw_lifted_noted(void) { return ps3_ppu_vst_noted != 0; }
+#else
+extern int ps3_ppu_vst_noted __attribute__((weak));
+static int sw_lifted_noted(void) { return &ps3_ppu_vst_noted && ps3_ppu_vst_noted != 0; }
+#endif
+
+/* A write to a watched line of this page has been made. */
+static inline void sw_page_written(uint32_t pg)
+{
+    __atomic_store_n(&s_sw_epoch[pg], __atomic_load_n(&s_sw_now, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+    /* Queue the page once. The exchange (a locked operation) makes the flag
+     * visible before the summary byte is written, and the service clears the
+     * summary byte before it scans the flags: one of the two sees the other. */
+    if (!__atomic_load_n(&s_sw_pending[pg], __ATOMIC_RELAXED)) {
+        (void)__atomic_exchange_n(&s_sw_pending[pg], 1, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&s_sw_summary[pg >> SW_REGION_SHIFT], 1, __ATOMIC_RELAXED);
+    }
+    __atomic_fetch_add(&s_sw_noted, 1ull, __ATOMIC_RELAXED);
+}
+
+/* From spu_coh_notify_write / _except, after the writer's fence: a store that
+ * began at ea has been made. */
+static void spu_coh_swatch_store(uint32_t ea)
+{
+    const unsigned char* b = g_vm_swatch_bits;
+    if (__builtin_expect(!b, 1)) return;
+    const uint32_t line = ea >> SPU_COH_LINE_SHIFT;
+    if (!((__atomic_load_n(&b[line >> 3], __ATOMIC_RELAXED) >> (line & 7)) & 1)) return;
+    if (__builtin_expect(s_sw_deaf & 1, 0)) return;
+    const uint32_t pg = ea >> SW_PAGE_SHIFT;
+    sw_page_written(pg);
+    /* a store of up to 16 bytes that begins in the line's last bytes also
+     * writes the next line, which can be the next page */
+    if ((ea & 127u) > 112u && ea <= 0xFFFFFFF0u && ((ea + 15u) >> SW_PAGE_SHIFT) != pg)
+        sw_page_written((ea + 15u) >> SW_PAGE_SHIFT);
+}
+
+void vm_swatch_note(uint32_t ea, uint32_t len)
+{
+    const unsigned char* b = g_vm_swatch_bits;
+    if (!b || !len) return;
+    if (__builtin_expect(s_sw_deaf & 2, 0)) return;
+    const uint32_t l0 = ea >> SPU_COH_LINE_SHIFT;
+    const uint64_t end = (uint64_t)ea + len - 1u;
+    const uint32_t l1 = (uint32_t)((end > 0xFFFFFFFFull ? 0xFFFFFFFFull : end) >> SPU_COH_LINE_SHIFT);
+    const uint32_t b0 = l0 >> 3, b1 = l1 >> 3;
+    uint32_t last_pg = 0xFFFFFFFFu;
+    for (uint32_t i = b0; i <= b1; i++) {
+        unsigned m = 0xFFu;
+        if (i == b0) m &= (0xFFu << (l0 & 7)) & 0xFFu;
+        if (i == b1) m &= 0xFFu >> (7u - (l1 & 7));
+        if (!(__atomic_load_n(&b[i], __ATOMIC_RELAXED) & m)) continue;
+        const uint32_t pg = i >> 2;             /* 8 lines a byte, 32 lines a page */
+        if (pg != last_pg) { sw_page_written(pg); last_pg = pg; }
+    }
+}
+
+static void sw_note_host(const void* host, size_t len)
+{
+    extern uint8_t* vm_base;
+    if (!vm_base || !len) return;
+    const uintptr_t off = (uintptr_t)((const uint8_t*)host - vm_base);
+    if ((uint64_t)off >= 0x100000000ull) return;
+    const uint64_t room = 0x100000000ull - (uint64_t)off;
+    vm_swatch_note((uint32_t)off, (uint32_t)((uint64_t)len < room ? (uint64_t)len : room - 1u));
+}
+static void sw_hook_forget(uint32_t addr, uint32_t size, int writable)
+{
+    vm_swatch_note(addr, size);
+    if (s_sw_prev.forget) s_sw_prev.forget(addr, size, writable);
+}
+static void sw_hook_forget_host(const void* host, size_t size, int writable)
+{
+    sw_note_host(host, size);
+    if (s_sw_prev.forget_host) s_sw_prev.forget_host(host, size, writable);
+}
+static void sw_hook_note_write(uint32_t ea, size_t len)
+{
+    const uint64_t room = 0x100000000ull - (uint64_t)ea;
+    vm_swatch_note(ea, (uint32_t)((uint64_t)len < room ? (uint64_t)len : room - 1u));
+    if (s_sw_prev.note_write) s_sw_prev.note_write(ea, len);
+}
+static void sw_hook_note_host_write(const void* host, size_t len)
+{
+    sw_note_host(host, len);
+    if (s_sw_prev.note_host_write) s_sw_prev.note_host_write(host, len);
+}
+
+int vm_swatch_active(void) { return g_vm_swatch_bits != NULL; }
+
+int vm_swatch_enable(void)
+{
+    static int s_state;                 /* 0 not tried, 1 on, -1 refused */
+    if (s_state) return s_state > 0;
+    s_state = -1;
+    if (!sw_lifted_noted()) {
+        fprintf(stderr, "[swatch] off: this build's lifted code does not note its vector stores (ps3_ppu_vst_noted)\n");
+        return 0;
+    }
+    unsigned char* bits = (unsigned char*)calloc(SPU_COH_BITMAP_SZ, 1);
+    uint32_t* epoch = (uint32_t*)calloc(SW_PAGES, sizeof(uint32_t));
+    unsigned char* pending = (unsigned char*)calloc(SW_PAGES, 1);
+    if (!bits || !epoch || !pending) {
+        free(bits); free(epoch); free(pending);
+        fprintf(stderr, "[swatch] off: no memory for its tables\n");
+        return 0;
+    }
+    s_sw_bits = bits; s_sw_epoch = epoch; s_sw_pending = pending;
+    /* OS writes and protection changes are announced through these; whoever
+     * had them (the page-protection watch) is still told. */
+    s_sw_prev = ps3_vm_watch_hook;
+    ps3_vm_watch_hook.forget = sw_hook_forget;
+    ps3_vm_watch_hook.forget_host = sw_hook_forget_host;
+    ps3_vm_watch_hook.note_write = sw_hook_note_write;
+    ps3_vm_watch_hook.note_host_write = sw_hook_note_host_write;
+    __atomic_store_n(&g_vm_swatch_bits, (const unsigned char*)bits, __ATOMIC_SEQ_CST);
+    s_state = 1;
+    { const char* e = getenv("PS3RECOMP_VM_SWATCH_DEAF"); s_sw_deaf = e ? atoi(e) : 0; }
+    fprintf(stderr, "[swatch] software write watch on (128-byte lines, 4 KiB pages)%s\n",
+            s_sw_deaf == 1 ? "; CONTROL: store reports are not noted" :
+            s_sw_deaf == 2 ? "; CONTROL: vm_swatch_note is not noted" :
+            s_sw_deaf == 3 ? "; CONTROL: no write is noted" : "");
+    return 1;
+}
+
+uint32_t vm_swatch_arm(uint32_t ea, uint32_t len)
+{
+    if (!s_sw_bits || !len) return 0;
+    if (__atomic_load_n(&s_sw_now, __ATOMIC_RELAXED) >= 0xFFFFFF00u) return 0;     /* epochs used up: no new watches */
+    const uint32_t first = ea >= 15u ? ea - 15u : 0u;       /* a store of up to 16 bytes that runs into the range */
+    const uint64_t end = (uint64_t)ea + len - 1u;
+    const uint32_t l0 = first >> SPU_COH_LINE_SHIFT;
+    const uint32_t l1 = (uint32_t)((end > 0xFFFFFFFFull ? 0xFFFFFFFFull : end) >> SPU_COH_LINE_SHIFT);
+    const uint32_t b0 = l0 >> 3, b1 = l1 >> 3;
+    uint32_t fresh = 0;
+    spu_lockline_lock();
+    for (uint32_t pg = l0 >> 5; pg <= (l1 >> 5); pg++)      /* the page byte first, as spu_coh_reserve does */
+        if (!g_spu_coh_pages[pg]) g_spu_coh_pages[pg] = 1;
+    for (uint32_t i = b0; i <= b1; i++) {
+        unsigned m = 0xFFu;
+        if (i == b0) m &= (0xFFu << (l0 & 7)) & 0xFFu;
+        if (i == b1) m &= 0xFFu >> (7u - (l1 & 7));
+        const unsigned have = s_sw_bits[i];
+        if ((have & m) != m) {
+            fresh += (uint32_t)__builtin_popcount(m & ~have);
+            __atomic_store_n(&s_sw_bits[i], (unsigned char)(have | m), __ATOMIC_RELAXED);
+        }
+        if ((s_coh_bitmap[i] & m) != m)
+            __atomic_fetch_or(&s_coh_bitmap[i], (unsigned char)m, __ATOMIC_SEQ_CST);
+    }
+    if (!g_spu_coh_bits) g_spu_coh_bits = s_coh_bitmap;
+    const uint32_t e = __atomic_add_fetch(&s_sw_now, 1u, __ATOMIC_SEQ_CST);
+    spu_lockline_unlock();
+    s_sw_arms++; s_sw_lines += fresh;
+    return e;
+}
+
+int vm_swatch_clean_since(uint32_t ea, uint32_t len, uint32_t epoch)
+{
+    if (!s_sw_epoch || !epoch || !len) return 0;
+    const uint64_t end = (uint64_t)ea + len - 1u;
+    const uint32_t p0 = ea >> SW_PAGE_SHIFT;
+    const uint32_t p1 = (uint32_t)((end > 0xFFFFFFFFull ? 0xFFFFFFFFull : end) >> SW_PAGE_SHIFT);
+    for (uint32_t pg = p0; pg <= p1; pg++)
+        if (__atomic_load_n(&s_sw_epoch[pg], __ATOMIC_RELAXED) >= epoch) return 0;
+    return 1;
+}
+
+int vm_swatch_marks_intact(uint32_t ea, uint32_t len)
+{
+    if (!s_sw_bits || !len) return 0;
+    const uint32_t first = ea >= 15u ? ea - 15u : 0u;
+    const uint64_t end = (uint64_t)ea + len - 1u;
+    const uint32_t l0 = first >> SPU_COH_LINE_SHIFT;
+    const uint32_t l1 = (uint32_t)((end > 0xFFFFFFFFull ? 0xFFFFFFFFull : end) >> SPU_COH_LINE_SHIFT);
+    for (uint32_t l = l0; ; l++) {
+        const unsigned bit = 1u << (l & 7u);
+        if (!(__atomic_load_n(&s_sw_bits[l >> 3], __ATOMIC_RELAXED) & bit)) return 0;
+        if (!(__atomic_load_n(&s_coh_bitmap[l >> 3], __ATOMIC_RELAXED) & bit)) return 0;
+        if (!g_spu_coh_pages[l >> (SW_PAGE_SHIFT - SPU_COH_LINE_SHIFT)]) return 0;
+        if (l == l1) break;
+    }
+    return g_spu_coh_bits == s_coh_bitmap;
+}
+
+/* Lock-line lock held: the marks of one page off, and everything on it (and
+ * whatever begins right after it) reads as written. */
+static void sw_release_page(uint32_t pg)
+{
+    __atomic_store_n(&s_sw_pending[pg], 0, __ATOMIC_SEQ_CST);   /* before the bits: a later write queues it again */
+    const uint32_t b0 = pg << 2;                                /* 32 lines = 4 bitmap bytes a page */
+    const int last_line = (s_sw_bits[b0 + 3] & 0x80u) != 0;     /* it may be the line before a range on the next page */
+    for (uint32_t k = 0; k < 4; k++) {
+        const unsigned w = s_sw_bits[b0 + k];
+        if (!w) continue;
+        __atomic_store_n(&s_sw_bits[b0 + k], 0, __ATOMIC_RELAXED);
+        const unsigned clr = w & ~(unsigned)s_spu_bitmap[b0 + k];   /* an SPU's mark stays */
+        if (clr) __atomic_fetch_and(&s_coh_bitmap[b0 + k], (unsigned char)~clr, __ATOMIC_SEQ_CST);
+    }
+    const uint32_t now = __atomic_load_n(&s_sw_now, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_sw_epoch[pg], now, __ATOMIC_RELAXED);
+    if (last_line && pg + 1u < SW_PAGES) __atomic_store_n(&s_sw_epoch[pg + 1u], now, __ATOMIC_RELAXED);
+    s_sw_released++;
+}
+
+void vm_swatch_service(void)
+{
+    if (!s_sw_bits) return;
+    for (uint32_t r = 0; r < SW_REGIONS; r++) {
+        if (!__atomic_load_n(&s_sw_summary[r], __ATOMIC_RELAXED)) continue;
+        (void)__atomic_exchange_n(&s_sw_summary[r], 0, __ATOMIC_SEQ_CST);   /* before the scan */
+        s_sw_sweeps++;
+        const uint32_t p0 = r << SW_REGION_SHIFT;
+        for (uint32_t k = 0; k < (1u << SW_REGION_SHIFT); k += 8) {
+            uint64_t w;
+            memcpy(&w, s_sw_pending + p0 + k, 8);
+            if (!w) continue;
+            spu_lockline_lock();
+            for (uint32_t j = 0; j < 8; j++)
+                if (__atomic_load_n(&s_sw_pending[p0 + k + j], __ATOMIC_RELAXED)) sw_release_page(p0 + k + j);
+            spu_lockline_unlock();
+        }
+    }
+}
+
+void vm_swatch_stats(vm_swatch_stats_t* out)
+{
+    if (!out) return;
+    out->arms = s_sw_arms; out->lines_marked = s_sw_lines;
+    out->noted = __atomic_load_n(&s_sw_noted, __ATOMIC_RELAXED);
+    out->released = s_sw_released; out->sweeps = s_sw_sweeps;
+}
+
 #ifdef __cplusplus
 }
 #endif
+
+/* Freeze report: every live SPU context that holds or has held a reservation
+ * (every SPURS kernel, task and job worker that ever did an atomic), with where
+ * it is (pc, status) and which line it watches. Read unlocked: a report taken
+ * while the game is hung, where the lock may be the thing that is stuck. Two
+ * reports a few seconds apart tell a spinning SPU (pc moving) from a parked one. */
+void spu_ctx_census(void)
+{
+    extern uint8_t* vm_base;
+    const unsigned n = s_coh_n;
+    fprintf(stderr, "[spu-census] %u contexts\n", n);
+    for (unsigned i = 0; i < n && s_coh_ctxs; i++) {
+        const spu_context* c = s_coh_ctxs[i];
+        if (!c) continue;
+        fprintf(stderr, "[spu-census]   ctx %p spu=%X img=%d pc=0x%05X status=%u resv[%d 0x%08X] ev stat=0x%X mask=0x%X wkl=%08X",
+                (const void*)c, c->spu_id, c->image_id, c->pc & 0x3FFFFu, c->status,
+                c->resv_valid, c->resv_ea, c->event_status, c->event_mask,
+                ((uint32_t)c->ls[0x1DC] << 24) | ((uint32_t)c->ls[0x1DD] << 16) | ((uint32_t)c->ls[0x1DE] << 8) | c->ls[0x1DF]);
+        if (c->resv_ea && vm_base) {
+            const uint8_t* p = vm_base + c->resv_ea;
+            fprintf(stderr, " line:");
+            for (int k = 0; k < 32; k += 4)
+                fprintf(stderr, " %02X%02X%02X%02X", p[k], p[k + 1], p[k + 2], p[k + 3]);
+        }
+        fprintf(stderr, "\n");
+    }
+}

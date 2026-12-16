@@ -6,6 +6,11 @@
  * bit-identical. Uncommon opcodes trap loudly (never silently wrong).
  */
 #include <time.h>
+/* timespec_get is C11; the PS5's libc lacks it. CLOCK_REALTIME is what TIME_UTC means. */
+#ifndef TIME_UTC
+#define TIME_UTC 1
+#define timespec_get(ts, base) (clock_gettime(CLOCK_REALTIME, (ts)) == 0 ? (base) : 0)
+#endif
 #include "../platform/mingw_timespec_get.h"   /* timespec_get on msvcrt MinGW */
 #include "spu_interp.h"
 #include "spu_helpers.h"
@@ -566,5 +571,119 @@ void spu_dispatch(spu_context* ctx, uint32_t target) {
             return;
         if ((next & 0x3FFFC) == target) return;   /* no-progress guard */
         target = next;
+    }
+}
+
+/* Shadow run (port verifiers: HS_PHYS_VERIFY): interpret a called SPU function
+ * on a COPY of a context (its own gpr and a private LS buffer) from ctx->pc
+ * until it returns to stop_lsa with the stack pointer it entered with. Pure
+ * interpretation: it never rejoins lifted code, and it refuses -- returns 0
+ * before executing it -- any instruction with an effect outside gpr + LS
+ * (channels, stop, halts, interrupt return, the taskset syscall entry), so the
+ * copy is the only thing it ever changes. Returns 1 when the function returned,
+ * 0 when refused or after max_steps. *steps_out = instructions executed. */
+int spu_interp_shadow(spu_context* ctx, uint32_t stop_lsa, uint64_t max_steps, uint64_t* steps_out)
+{
+    const uint32_t sp = ctx->gpr[1]._u32[0];
+    uint64_t steps = 0;
+    int ok = 0;
+    stop_lsa &= 0x3FFFC;
+    for (;;) {
+        if ((ctx->pc & 0x3FFFC) == stop_lsa && ctx->gpr[1]._u32[0] == sp) { ok = 1; break; }
+        if (steps >= max_steps || ctx->pc == 0xA70u) break;
+        const uint32_t m = ctx->pc & SPU_LS_MASK;
+        const uint8_t* p = ctx->ls;
+        const uint32_t insn = ((uint32_t)p[m] << 24) | ((uint32_t)p[m+1] << 16)
+                            | ((uint32_t)p[m+2] << 8) | p[m+3];
+        spu_ins d; spu_decode1(insn, ctx->pc, &d);
+        switch (d.op) {
+        case SPU_wrch: case SPU_rdch: case SPU_rchcnt: case SPU_stop: case SPU_stopd:
+        case SPU_heq: case SPU_heqi: case SPU_hgt: case SPU_hgti: case SPU_hlgt: case SPU_hlgti:
+        case SPU_iret: case SPU_bisled:
+            goto out;
+        default: break;
+        }
+        if (spu_step(ctx)) break;
+        steps++;
+    }
+out:
+    if (steps_out) *steps_out = steps;
+    return ok;
+}
+
+/* Event-stepped shadow run (port verifiers: channel-using native code). Interpret a COPY
+ * of a context until its next "event", which the caller names:
+ *   kind 1/2/3: the next instruction is wrch / rdch / rchcnt (not executed; *ch_out, *rt_out
+ *               give its channel and target register);
+ *   kind 4:     the next instruction is a call (brsl / brasl / bisl) whose return address
+ *               is ret_call: that call IS executed (link set, pc = its target);
+ *   kind 0:     the function returns: pc == ret_call with the stack pointer sp.
+ * Other calls are stepped into (the caller ran them inline). Returns 1 at the named event,
+ * -1 at a different event (another channel op, or the return when an event was expected),
+ * 0 when refused (stop, halts, iret, bisled) or after max_steps. */
+int spu_interp_to_event(spu_context* ctx, int kind, uint32_t ret_call, uint32_t sp, uint64_t max_steps,
+                        uint64_t* steps_out, int* ch_out, int* rt_out)
+{
+    uint64_t steps = 0;
+    int res = 0;
+    ret_call &= 0x3FFFC;
+    for (;;) {
+        if (kind == 0 && (ctx->pc & 0x3FFFC) == ret_call && ctx->gpr[1]._u32[0] == sp) { res = 1; break; }
+        if (steps >= max_steps || ctx->pc == 0xA70u) break;
+        const uint32_t m = ctx->pc & SPU_LS_MASK;
+        const uint8_t* p = ctx->ls;
+        const uint32_t insn = ((uint32_t)p[m] << 24) | ((uint32_t)p[m+1] << 16)
+                            | ((uint32_t)p[m+2] << 8) | p[m+3];
+        spu_ins d; spu_decode1(insn, ctx->pc, &d);
+        int ev = 0;
+        switch (d.op) {
+        case SPU_wrch: ev = 1; break;
+        case SPU_rdch: ev = 2; break;
+        case SPU_rchcnt: ev = 3; break;
+        case SPU_heq: case SPU_heqi: case SPU_hgt: case SPU_hgti: case SPU_hlgt: case SPU_hlgti: {
+            /* an assertion the native code passes too: step over it when it does not fire
+             * (stepping a firing one would stop the copy and dump a trace) */
+            const uint32_t a = PREF(A), rhs = (d.op==SPU_heq||d.op==SPU_hgt||d.op==SPU_hlgt) ? PREF(B) : (uint32_t)I;
+            const int hit = (d.op==SPU_heq||d.op==SPU_heqi) ? (a == rhs)
+                          : (d.op==SPU_hgt||d.op==SPU_hgti) ? ((int32_t)a > (int32_t)rhs) : (a > rhs);
+            if (hit) goto out;
+            break; }
+        case SPU_stop: case SPU_stopd:
+        case SPU_iret: case SPU_bisled:
+            goto out;
+        case SPU_brsl: case SPU_brasl: case SPU_bisl:
+            if (kind == 4 && ((m + 4) & 0x3FFFC) == ret_call) {
+                if (spu_step(ctx)) goto out;
+                steps++;
+                res = 1;
+                goto out;
+            }
+            break;
+        default: break;
+        }
+        if (ev) {
+            if (ch_out) *ch_out = d.ch;
+            if (rt_out) *rt_out = d.rt;
+            res = ev == kind ? 1 : -1;
+            break;
+        }
+        if (spu_step(ctx)) break;
+        steps++;
+    }
+out:
+    if (steps_out) *steps_out = steps;
+    return res;
+}
+
+/* Finish a called function by interpretation on the REAL context, channels and
+ * all, until it returns to stop_lsa with stack pointer sp (port natives: the
+ * rare way out of a native tree from inside one of its callees, where no lifted
+ * entry exists to resume at). Returns 1 when it returned, 0 if the SPU stopped. */
+int spu_interp_finish(spu_context* ctx, uint32_t stop_lsa, uint32_t sp)
+{
+    stop_lsa &= 0x3FFFC;
+    for (;;) {
+        if ((ctx->pc & 0x3FFFC) == stop_lsa && ctx->gpr[1]._u32[0] == sp) return 1;
+        if (spu_step(ctx)) return 0;
     }
 }

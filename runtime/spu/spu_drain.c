@@ -11,7 +11,7 @@
 /* setjmp/longjmp also save and restore the signal mask on POSIX: one
  * sigprocmask system call per halt, stack reset or task resume. These frames
  * never cross a signal handler, so the mask is the same at both ends. */
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__PROSPERO__)   /* the PS5 libc has no _setjmp */
 #define SPU_SETJMP(env) setjmp(env)
 #define SPU_LONGJMP(env, v) longjmp(env, v)
 #else
@@ -28,9 +28,11 @@ typedef struct spu_irq_frame {
 } spu_irq_frame;
 
 /* Pending cross-function transfer target for this host thread's SPU context. */
+#if !PS3RECOMP_SPU_CTX_TRAMP   /* else they are spu_context fields */
 SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*) = 0;
 SPU_THREAD_LOCAL uint32_t g_spu_pch[8];
 SPU_THREAD_LOCAL unsigned g_spu_pch_n;
+#endif
 
 /* yz_lockstep_tick now has its real body in spu_lockstep.c (milestone 2). */
 
@@ -115,6 +117,11 @@ SPU_DRAIN_INLINE void spu_task_launch_check_inline(spu_context* ctx, void* fn,
  * SPU_PCHIST, SPU_NO_LS0_END, SPU_EXITTRACE, SPU_STEPTRACE, SPU_JOBDRAIN and
  * SPURS_PM_FLOW. */
 volatile int g_spu_direct = -1;
+/* Lifted `bi` sites whose target is known at lift time (spu_lifter --const-bi)
+ * jump straight to the lifted code; like SPU_DIRECT this skips per-step drain
+ * work, so it follows g_spu_direct. SPU_CONST_BI=0 sends them through the
+ * resolver again. -1 until spu_direct_init. */
+volatile int g_spu_const_bi = -1;
 void spu_direct_init(void)
 {
     if (g_spu_direct >= 0) return;
@@ -134,6 +141,8 @@ void spu_direct_init(void)
 #endif
     if (!on) fprintf(stderr, "[spu] direct tail calls off (%s)\n", why);
     g_spu_direct = on;
+    { const char* c = getenv("SPU_CONST_BI");
+      g_spu_const_bi = on && !(c && c[0] == '0' && !c[1]); }
 }
 
 static void spu_job_ls0_note(const spu_context* ctx)
@@ -146,7 +155,7 @@ static void spu_job_ls0_note(const spu_context* ctx)
 
 void spu_task_launch_check(spu_context* ctx, void* fn)
 {
-    spu_task_launch_check_inline(ctx, fn, &t_recent);
+    spu_task_launch_check_inline(ctx, fn, SPU_TS(ctx, SPU_TS_RECENT, t_recent));
 }
 
 SPU_DRAIN_INLINE void spu_drain_hop_inline(spu_context* ctx,
@@ -160,7 +169,7 @@ SPU_DRAIN_INLINE void spu_drain_hop_inline(spu_context* ctx,
 
 void spu_drain_hop(spu_context* ctx, void (*fn)(spu_context*))
 {
-    spu_drain_hop_inline(ctx, fn, &t_recent);
+    spu_drain_hop_inline(ctx, fn, SPU_TS(ctx, SPU_TS_RECENT, t_recent));
 }
 
 static void spu_task_launch_slow(spu_context* ctx)
@@ -540,8 +549,10 @@ extern spu_drain_fn spu_lookup(uint32_t addr, int image_id);
 extern spu_drain_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa);
 
 
+SPU_THREAD_LOCAL unsigned long long g_spu_cnt_dc;
 void spu_drain_call(spu_context* ctx, uint32_t return_pc)
 {
+    (*SPU_TS(ctx, SPU_TS_DC, g_spu_cnt_dc))++;
     if (__builtin_expect(g_spu_direct < 0, 0)) spu_direct_init();
     spu_depth_guard_check(ctx);
     /* On the way out, the enclosing drain's return pc is the innermost one
@@ -557,7 +568,7 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
     f.prev = 0; f.depth = 0; f.image_id = 0;
     /* Nested contexts/drains share this thread's cursor. Only its address is
      * stable across guest calls and IRQ longjmps, never the stored contents. */
-    spu_recent_history* const recent = &t_recent;
+    spu_recent_history* const recent = SPU_TS(ctx, SPU_TS_RECENT, t_recent);
     /* The pending-transfer slot is thread-local, and on Darwin every access
      * to a thread-local is a call to the TLV resolver. The slot's address is
      * fixed for the life of this host thread, and a drain never leaves its

@@ -17,10 +17,12 @@
 #include "spurs_taskset.h"  /* REAL BE CellSpursTaskset layout builders (fork Option-B) */
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_base (guest mem) */
 #include "ps3emu/ps3_tprof.h"    /* PS3_TPROF: in-process samples of the SPU workers */
+#include "ps3emu/ps3_ftrace.h"   /* PS3_FTRACE: worker busy spans (one policy-module run each) */
 #include <stdio.h>
 #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */
 #include <string.h>
 #include <stdint.h>
+#include <xmmintrin.h>  /* _mm_setcsr: SPU_FAST_FLOAT */
 #include "ps3emu/log_first.h"
 #include "ps3emu/nid.h"         /* ps3_compute_nid: context-handler registration */
 
@@ -607,6 +609,18 @@ static void wkl_count_set(u32 ea, u32 field, u32 wid, int is2, u32 v)
 #define SPURS_SPU_TID_BASE 0x70000000u
 #define SPURS_SPU_TID(inst, spu) (SPURS_SPU_TID_BASE | ((u32)(inst) << 4) | (u32)(spu))
 
+/* Wake every instance's kernel for a full admission pass now, instead of at
+ * its next 1 ms timeout (wwsjob_native.c calls it on a job publish when
+ * WWSJOB_KERNEL_POKE=1: a worker that went back to the kernel between bursts
+ * of jobs is re-admitted at once -- on the PS5 the profiler showed the SPURS
+ * workers asleep half the time while the PPU waited on them 41%). */
+void spurs_kernel_poke(void)
+{
+    for (int i = 0; i < MAX_SPURS_INST; i++)
+        if (__atomic_load_n(&s_inst[i].ea, __ATOMIC_ACQUIRE))
+            WakeAllConditionVariable(&s_inst[i].wake);
+}
+
 static struct SpursInst* spurs_inst_find(u32 ea)
 {
     for (int i = 0; i < MAX_SPURS_INST; i++)
@@ -663,6 +677,16 @@ static s32 spurs_initialize_common(u32 spurs_ea, u32 nspus, const char* prefix,
     ReleaseSRWLockExclusive(&si->lock);
     ReleaseSRWLockExclusive(&s_inst_directory_lock);
     si->nspus = (nspus > 0 && nspus <= CELL_SPURS_MAX_SPU) ? nspus : 1;
+    /* SPURS_NSPUS=<n>: run the instance on n workers instead of what the
+     * title asked for. The SPUs are host threads here, so a title that
+     * reserved fewer than the hardware's six (Heavenly Sword asks for 5; its
+     * job list has six lanes) can be given more. */
+    { const char* e = getenv("SPURS_NSPUS");
+      const int n = e ? atoi(e) : 0;
+      if (n > 0 && n <= CELL_SPURS_MAX_SPU && n != (int)si->nspus) {
+          fprintf(stderr, "[cellSpurs] SPURS_NSPUS: %u -> %d workers\n", si->nspus, n);
+          si->nspus = (u32)n;
+      } }
     memset(si->prefix, 0, sizeof(si->prefix));
     if (prefix) memcpy(si->prefix, prefix, 15);
 
@@ -1299,7 +1323,7 @@ s32 cellSpursCreateTask(CellSpursTaskset* taskset, CellSpursTaskId* taskId,
             g_ydkj_real_taskset_ea = taskset_ea;
             g_ydkj_real_taskid     = i;
 
-            printf("[cellSpurs] CreateTask(id=%u, entry=%p, arg=%08X %08X %08X %08X"
+            if (ps3_log_verbose()) printf("[cellSpurs] CreateTask(id=%u, entry=%p, arg=%08X %08X %08X %08X"
                    " ctx=0x%08X lsp=%08X %08X %08X %08X)\n",
                    s_tasks[i].id, elf, task_arg[0], task_arg[1], task_arg[2], task_arg[3],
                    context_ea, task_lsp[0], task_lsp[1], task_lsp[2], task_lsp[3]);
@@ -2144,6 +2168,12 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
     { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }
 #endif
     ps3_tprof_thread('S', (uint32_t)slot->spu_num);
+    /* Flush-to-zero + denormals-are-zero for this worker's whole life, always:
+     * SPU single precision has no denormals, and lifted sources built with
+     * SPU_FAST_FLOAT_ONLY (the native float path) rely on it. It used to follow
+     * SPU_FAST_FLOAT, so SPU_FAST_FLOAT=0 (exact helpers for the gated sources)
+     * also took it away from the fast-only job modules. */
+    _mm_setcsr(_mm_getcsr() | 0x8040u);
     AcquireSRWLockExclusive(&si->lock);
     for (;;) {
         while (!slot->busy && !si->stopping) {
@@ -2154,8 +2184,22 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
         if (si->stopping && !slot->busy) break;
         t_spurs_scheduler_write = 0;   /* the module's own writes are requests */
         ReleaseSRWLockExclusive(&si->lock);
+        const uint64_t ft_t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
+        /* WWSJOB_NATIVE=1: the WWS job manager's workload (its 0x2B80-byte policy
+         * module) runs natively: wwsjob_native.c claims and runs the jobs of the
+         * list the workload data names. Reported active (a poll) so the kernel
+         * keeps re-admitting it every pass instead of backing off. */
+        extern int wwsjob_native_enabled(void);
+        extern int wwsjob_native_run(uint32_t list_ea, uint32_t spu_num, uint32_t spurs_ea, int pm_image_id);
+        extern SPU_THREAD_LOCAL volatile unsigned g_spurs_pm_polls;
+        if (wwsjob_native_enabled() && slot->pm_size == 0x2B80u && (uint32_t)slot->data) {
+            wwsjob_native_run((uint32_t)slot->data, (uint32_t)slot->spu_num, slot->ea, slot->image_id);
+            g_spurs_pm_polls = 1;
+        } else
         spu_run_policy_module(slot->fn, slot->image_id, slot->pm, slot->pm_size,
                               slot->data, slot->wid, slot->ea, slot->spu_num);
+        if (ft_t0) ps3_ft_span(PS3_FT_SPU_BUSY, (uint32_t)slot->spu_num, (uint32_t)slot->image_id,
+                               slot->wid, ft_t0, ps3_ft_now());
         extern SPU_THREAD_LOCAL volatile unsigned g_spurs_pm_polls;
         unsigned polls = g_spurs_pm_polls;
         AcquireSRWLockExclusive(&si->lock);
@@ -2342,11 +2386,77 @@ static void spurs_scheduler_retire(u32 ea)
     ReleaseSRWLockExclusive(&s_workload_registry_lock);
 }
 
+/* SPURS_KICK_FAST=1 (flight 112, docs/suggestions.md row 14): the cheaper job kick in
+ * cellSpursReadyCountStore, called ~1,000 times a second by the PS5 main thread.
+ * SPURS_KICK_FAST_AB=<s>: on and off in turns of <s> seconds ([spurs-kick] fast|old), an
+ * in-session A/B; either way is the same request to the same coordinator. */
+static int spurs_kick_fast(void)
+{
+    static int on = -1, ab = 0, last = -1;
+    if (on < 0) {
+        const char* e = getenv("SPURS_KICK_FAST_AB"); ab = e && atoi(e) > 0 ? atoi(e) : 0;
+        e = getenv("SPURS_KICK_FAST"); on = (e && *e == '1') || ab;
+    }
+    if (!on) return 0;
+    if (!ab) return 1;
+    const int w = (int)((ps3_ft_now() / 1000000000ull / (unsigned)ab) & 1);   /* 0 fast, 1 old */
+    if (__atomic_exchange_n(&last, w, __ATOMIC_RELAXED) != w) fprintf(stderr, "[spurs-kick] %s\n", w ? "old" : "fast");
+    return !w;
+}
+/* SPURS_READY_FAST=1 (opt-in; fresh-eyes report 12-10, item 3): PS5 log 157, Dawn Siege barrage: main
+ * spends about 2.4 ms a frame inside cellSpursReadyCountStore, a few hundred calls, each taking two locks
+ * and usually waking the coordinator -- whose pass then finds every SPU busy and does nothing. With every
+ * SPU of the instance busy the call only has to leave the byte: the store goes first, then a full barrier,
+ * then the busy flags are read again. A SPU that frees itself does so under the instance lock and wakes
+ * the coordinator afterwards, so either this thread sees the free slot (and takes the old path, kick
+ * included) or the coordinator's pass comes after the store and reads it. The coordinator's own
+ * read-modify-write of the byte is under the lock line, so the store takes that too.
+ * SPURS_READY_FAST_AB=<secs>: on and off in turns ("[spurs-ready] fast|old"). */
+static int spurs_ready_fast(void)
+{
+    static int on = -1, ab = 0, last = -1;
+    if (on < 0) {
+        const char* e = getenv("SPURS_READY_FAST_AB"); ab = e && atoi(e) > 0 ? atoi(e) : 0;
+        e = getenv("SPURS_READY_FAST"); on = (e && *e == '1') || ab;
+    }
+    if (!on) return 0;
+    if (!ab) return 1;
+    const int w = (int)((ps3_ft_now() / 1000000000ull / (unsigned)ab) & 1);   /* 0 fast, 1 old */
+    if (__atomic_exchange_n(&last, w, __ATOMIC_RELAXED) != w) fprintf(stderr, "[spurs-ready] %s\n", w ? "old" : "fast");
+    return !w;
+}
+static int spurs_all_busy(const struct SpursInst* si)
+{
+    for (u32 sn = 0; sn < si->nspus; sn++)
+        if (!__atomic_load_n(&si->slots[sn].busy, __ATOMIC_SEQ_CST)) return 0;
+    return si->nspus != 0;
+}
 s32 cellSpursReadyCountStore(CellSpurs* spurs, CellSpursWorkloadId wid,
                              u32 value)
 {
     if (!spurs) return CELL_SPURS_CORE_ERROR_NULL_POINTER;
     if (wid >= SPURS_MAX_WID) return CELL_SPURS_CORE_ERROR_INVAL;
+    if (spurs_kick_fast() && spurs_ready_fast()) {
+        struct SpursInst* fi = spurs_inst_find((u32)(uintptr_t)spurs);
+        if (fi && fi->kernel_live && !fi->stopping && !fi->starting &&
+            s_workloads[wid].in_use && s_workloads[wid].spurs_ea == fi->ea && spurs_all_busy(fi)) {
+            static unsigned long long s_fast, s_back;
+            const u32 ra = fi->ea + wkl_ready_off(wid);
+            spu_lockline_lock();                         /* vm_write8, with the lock line taken either way */
+            s_workloads[wid].readyCount = value;
+            vm_base[ra] = (u8)value;
+            if (spu_coh_line_reserved(ra)) spu_coh_notify_write(ra);
+            spu_lockline_unlock();
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            if (spurs_all_busy(fi)) {
+                const unsigned long long n = __atomic_add_fetch(&s_fast, 1, __ATOMIC_RELAXED);
+                if (n == 1 || (n & 0xFFFF) == 0)
+                    fprintf(stderr, "[spurs-ready] %llu stores left without a kick (every SPU busy), %llu fell back after the store\n", n, s_back);
+                return CELL_OK;
+            }
+            __atomic_add_fetch(&s_back, 1, __ATOMIC_RELAXED);    /* a SPU came free: the old path, kick included */
+        }
+    }
     struct SpursInst* si;
     s32 rc = spurs_api_lock((u32)(uintptr_t)spurs, &si);
     if (rc) return rc;
@@ -2363,6 +2473,19 @@ s32 cellSpursReadyCountStore(CellSpurs* spurs, CellSpursWorkloadId wid,
         else if (_n == 32)
             printf("[cellSpurs] ReadyCountStore further logs suppressed\n");
         _n++;
+    }
+    if (spurs_kick_fast()) {
+        /* SPURS_KICK_FAST: mark a kick (the coordinator's next pass serves requested
+         * workloads), let go of both locks, THEN wake the coordinator -- and only if no
+         * kick was pending, since a pending kick already has its wake on the way. Woken
+         * under the lock, the coordinator's first act was to block on the lock this thread
+         * still held, and this thread's unlock then needed a second wake. Same pass, same
+         * admission: the coordinator re-reads the guest bytes under the lock as always. */
+        const int had = __atomic_exchange_n(&si->kick, 1, __ATOMIC_ACQ_REL);
+        ReleaseSRWLockExclusive(&s_workload_registry_lock);
+        ReleaseSRWLockExclusive(&si->lock);
+        if (!had) WakeAllConditionVariable(&si->wake);
+        return CELL_OK;
     }
     spurs_api_unlock(si);
     return CELL_OK;

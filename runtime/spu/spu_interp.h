@@ -34,6 +34,14 @@ uint32_t spu_interp_run(spu_context* ctx, uint32_t start_lsa);
 /* As spu_interp_run, but also hands back at stop_lsa (0 = no such point): the
  * return point of the drain the caller goes back to (spu_smc_microstep). */
 uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa);
+/* Interpret a called function on a COPY of a context, refusing anything with an
+ * effect outside gpr + LS; 1 = it returned to stop_lsa (see spu_interp.c). */
+int spu_interp_shadow(spu_context* ctx, uint32_t stop_lsa, uint64_t max_steps, uint64_t* steps_out);
+/* Finish a called function on the REAL context by interpretation (channels
+ * included) until it returns to stop_lsa with stack pointer sp. */
+int spu_interp_finish(spu_context* ctx, uint32_t stop_lsa, uint32_t sp);
+int spu_interp_to_event(spu_context* ctx, int kind, uint32_t ret_call, uint32_t sp, uint64_t max_steps,
+                        uint64_t* steps_out, int* ch_out, int* rt_out);
 
 /* The single dispatch point every computed branch routes through. If `target`
  * is a registered lifted entry, runs it; otherwise interprets from `target`.

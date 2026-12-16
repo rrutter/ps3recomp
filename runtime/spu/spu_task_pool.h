@@ -19,7 +19,7 @@
  * task starts running, and the run function may free it.
  *
  * Header-only so the synthetic test (tests/test_spu_task_pool.c) can drive it
- * directly. POSIX only: Windows keeps one thread per task.
+ * directly. POSIX (pthreads) and Windows (SRW lock + condition variable).
  */
 #ifndef PS3RECOMP_SPU_TASK_POOL_H
 #define PS3RECOMP_SPU_TASK_POOL_H
@@ -144,6 +144,104 @@ static inline int spu_task_pool_submit(spu_task_pool* pool, spu_task_pool_item* 
     pthread_detach(th);
     return 1;
 }
-#endif /* !_WIN32 */
+#else /* _WIN32 */
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <stddef.h>
+
+/* The same pool on Windows primitives. Heavenly Sword starts ~150-280 SPURS
+ * tasks a second; a new thread each (256 MB reservation, cold stack, fresh
+ * TLS) cost ~0.2 ms before the task ran, and threads that live ~20 ms are
+ * invisible to a sampling profiler. */
+struct spu_task_pool;
+
+typedef struct spu_task_pool_item {
+    void (*run)(void* arg);
+    void* arg;
+    struct spu_task_pool* pool;
+    struct spu_task_pool_item* next;
+} spu_task_pool_item;
+
+typedef struct spu_task_pool {
+    SRWLOCK mu;
+    CONDITION_VARIABLE cv;
+    spu_task_pool_item* head;
+    spu_task_pool_item* tail;
+    unsigned queued, idle, threads;
+    unsigned long long reused, created, retired;
+    unsigned idle_ms;
+    size_t   stack_size;
+} spu_task_pool;
+
+#define SPU_TASK_POOL_INIT(idle_ms, stack_size)                          \
+    { SRWLOCK_INIT, CONDITION_VARIABLE_INIT, NULL, NULL,                 \
+      0, 0, 0, 0, 0, 0, (idle_ms), (stack_size) }
+
+static DWORD WINAPI spu_task_pool_thread_win(LPVOID p)
+{
+    spu_task_pool_item* it = (spu_task_pool_item*)p;
+    spu_task_pool* pool = it->pool;
+    for (;;) {
+        void (*run)(void*) = it->run;   /* copy out: the task may free the record */
+        void* arg = it->arg;
+        run(arg);
+
+        AcquireSRWLockExclusive(&pool->mu);
+        pool->idle++;
+        const ULONGLONG until = GetTickCount64() + pool->idle_ms;
+        while (!pool->head) {
+            const ULONGLONG now = GetTickCount64();
+            if (now >= until) break;
+            SleepConditionVariableSRW(&pool->cv, &pool->mu, (DWORD)(until - now), 0);
+        }
+        pool->idle--;
+        if (!pool->head) {              /* idle too long: retire */
+            pool->threads--;
+            pool->retired++;
+            ReleaseSRWLockExclusive(&pool->mu);
+            return 0;
+        }
+        it = pool->head;
+        pool->head = it->next;
+        if (!pool->head) pool->tail = NULL;
+        pool->queued--;
+        ReleaseSRWLockExclusive(&pool->mu);
+    }
+}
+
+static inline int spu_task_pool_submit(spu_task_pool* pool, spu_task_pool_item* it,
+                                       void (*run)(void*), void* arg)
+{
+    it->run = run; it->arg = arg; it->pool = pool; it->next = NULL;
+
+    AcquireSRWLockExclusive(&pool->mu);
+    if (pool->idle > pool->queued) {    /* an idle thread will take it at once */
+        if (pool->tail) pool->tail->next = it; else pool->head = it;
+        pool->tail = it;
+        pool->queued++;
+        pool->reused++;
+        WakeConditionVariable(&pool->cv);
+        ReleaseSRWLockExclusive(&pool->mu);
+        return 1;
+    }
+    pool->threads++;
+    pool->created++;
+    ReleaseSRWLockExclusive(&pool->mu);
+
+    HANDLE th = CreateThread(NULL, pool->stack_size, spu_task_pool_thread_win, it,
+                             pool->stack_size ? STACK_SIZE_PARAM_IS_A_RESERVATION : 0, NULL);
+    if (!th) {
+        AcquireSRWLockExclusive(&pool->mu);
+        pool->threads--;
+        pool->created--;
+        ReleaseSRWLockExclusive(&pool->mu);
+        return 0;
+    }
+    CloseHandle(th);
+    return 1;
+}
+#endif /* _WIN32 */
 
 #endif /* PS3RECOMP_SPU_TASK_POOL_H */

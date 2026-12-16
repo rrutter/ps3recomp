@@ -573,7 +573,11 @@ void spu_raw_reg_store(uint32_t ea, uint32_t val, int width)
             if (r < s->get_runs)   s->get_hi[r] += size;
             else if (r < 8)      { s->get_lo[r] = lsa; s->get_hi[r] = lsa + size; s->get_runs++; }
         }
-        else if (cmd & 0x20u) memcpy(vm_base + ea, ls, size);   /* PUT: LS -> EA */
+        else if (cmd & 0x20u) {                                 /* PUT: LS -> EA */
+            extern void vm_swatch_note(uint32_t ea, uint32_t len);
+            memcpy(vm_base + ea, ls, size);
+            vm_swatch_note(ea, size);                           /* a write no table sees (vm_swatch.h) */
+        }
         if (dbg())
             fprintf(stderr, "[spu-raw] spu%u proxy cmd=0x%02X lsa=0x%05X ea=0x%08X size=0x%X\n",
                     (unsigned)(s - s_spu), cmd, lsa, ea, size);

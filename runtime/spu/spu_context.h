@@ -36,6 +36,17 @@ extern "C" {
 #else
 #  define SPU_NOINLINE_COLD __attribute__((noinline, cold))
 #endif
+/* The quadword local-store accessors: a few instructions, used at almost
+ * every lifted SPU load and store. In the big lifted functions clang ran out
+ * of inlining budget and called an out-of-line copy instead (~7% of an SPU
+ * worker in the Heavenly Sword battle), so force them in. */
+#if defined(__clang__) || defined(__GNUC__)
+#  define SPU_LS_INLINE static inline __attribute__((always_inline))
+#elif defined(_MSC_VER)
+#  define SPU_LS_INLINE static __forceinline
+#else
+#  define SPU_LS_INLINE static inline
+#endif
 
 /* Local store size: 256 KB */
 #define SPU_LS_SIZE         (256 * 1024)
@@ -439,6 +450,19 @@ typedef struct spu_context {
      * reservation ends on this thread. Owner thread only. */
     uint32_t coh_live_line;
     int coh_live_counted;
+
+    /* SPU_CTX_TRAMP (below): the pending-transfer slot and the recent-PC ring,
+     * kept here instead of in thread-locals. Owner thread only. */
+    void (*ctx_tramp_fn)(struct spu_context*);
+    uint32_t ctx_pch[8];
+    unsigned ctx_pch_n;
+
+    /* SPU_TS (below, SPU_CTX_TRAMP builds): the addresses of the hot
+     * thread-locals (dispatch counters, caches, the WWS worker) as the thread
+     * now running this context resolved them, and that thread's identity.
+     * Written only by the thread running the context. */
+    void* ts_owner;
+    void* ts_slot[16];
 } spu_context;
 
 /* event_status is written from more than one host thread: the SPU's own
@@ -655,7 +679,7 @@ static SPU_NOINLINE_COLD void spu_ls_read_diag(const spu_context* ctx, uint32_t 
     g_spu_ls_rdiag = g_spu_ls_probe || spu_ls_wws_probe_on() || g_spu_ls_watch_n != 0;
 }
 
-static inline u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
+SPU_LS_INLINE u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
 {
     u128 v;
     if (__builtin_expect(g_spu_ls_rdiag != 0, 0))
@@ -757,7 +781,7 @@ static SPU_NOINLINE_COLD void spu_ls_write_diag(spu_context* ctx, uint32_t lsa, 
     g_spu_ls_wdiag = spu_ls_wws_probe_on() || g_spu_smc_watch || g_spu_ls_watch_n != 0;
 }
 
-static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
+SPU_LS_INLINE void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
 {
     lsa &= SPU_LS_MASK & ~0xFu;
     uint8_t* p = &ctx->ls[lsa];
@@ -904,7 +928,38 @@ static inline int spu_channel_has_data(const spu_channel* ch)
 /* Indirect-branch dispatcher (spu_channels.c): resolves ctx->pc to a lifted
  * function in the active image and runs it. Referenced by SPU_RET/SPU_DRAIN. */
 void spu_indirect_branch(spu_context* ctx);
+/* Native functions at local-store addresses, per host thread: an indirect
+ * branch to one of these addresses calls the native function instead of the
+ * lifted code (wwsjob_native.c gives WWS jobs a native job-manager API this
+ * way). The function returns like lifted code (SPU_RET). n = 0 clears. */
+typedef struct { uint32_t lsa; void (*fn)(spu_context*); } spu_ls_override;
+void spu_set_ls_overrides(const spu_ls_override* table, int n);
 
+/* SPU_CTX_TRAMP: the pending-transfer slot and the recent-PC ring live in the
+ * spu_context (ctx_tramp_fn / ctx_pch / ctx_pch_n) instead of thread-locals.
+ * On by default on the PS5, where the SDK builds with -femulated-tls: every
+ * thread-local access is a call to __emutls_get_address, and lifted code tests
+ * the slot at every SPU call and branch (SPU_DRAIN, SPU_DIRECT) -- a call in
+ * the middle of the hottest code, which also spills every vector register
+ * around it. Flight 19: the tight job modules ran 8-12x the PC's time, against
+ * a 2.6-3.6x hardware gap. A context runs on one host thread at a time, and
+ * lifted code always passes its own ctx, so per-context state is the same
+ * state; a nested context (wwsjob_shadow_entry's sandbox) simply has its own
+ * slot instead of saving and restoring the thread's. Every use names `ctx`
+ * (lifted code, the runtime's SPU functions); PS3RECOMP_SPU_CTX_TRAMP=0/1
+ * overrides the default. */
+#if !defined(PS3RECOMP_SPU_CTX_TRAMP)
+#  if defined(__PROSPERO__)
+#    define PS3RECOMP_SPU_CTX_TRAMP 1
+#  else
+#    define PS3RECOMP_SPU_CTX_TRAMP 0
+#  endif
+#endif
+#if PS3RECOMP_SPU_CTX_TRAMP
+#  define g_spu_trampoline_fn ((ctx)->ctx_tramp_fn)
+#  define g_spu_pch           ((ctx)->ctx_pch)
+#  define g_spu_pch_n         ((ctx)->ctx_pch_n)
+#else
 /* Pending cross-function transfer target; NULL when none. Thread-local: each
  * spu_context is pinned to one host thread for its lifetime. */
 extern SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);
@@ -914,6 +969,48 @@ extern SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);
  * trampoline hop, which is the one that actually precedes a bad branch. */
 extern SPU_THREAD_LOCAL uint32_t g_spu_pch[8];
 extern SPU_THREAD_LOCAL unsigned g_spu_pch_n;
+#endif
+
+/* SPU_TS(ctx, slot, var): the address of thread-local `var` for this thread,
+ * without a TLS lookup on the hot path. The PS5 SDK builds with
+ * -femulated-tls, so every thread-local access is a call to
+ * __emutls_get_address; flight 41 counted ~50M of them a second on the SPU
+ * threads (the dispatch counters, the dispatch and lookup caches, the MFC
+ * engine cache, the WWS worker), against ~5M/s spent elsewhere. The context
+ * caches each variable's address for the thread that resolved it, keyed by
+ * that thread's pthread_self(), so the
+ * state is exactly the per-thread state it was; a context that moves to
+ * another thread rebinds. SPU_TS=0 in the environment turns the cache off
+ * (every access back to the plain thread-local). Elsewhere it is &var. */
+#define SPU_TS_IB      0   /* g_spu_cnt_ib */
+#define SPU_TS_LK      1   /* g_spu_cnt_lk */
+#define SPU_TS_DMA     2   /* g_spu_cnt_dma */
+#define SPU_TS_LLAR    3   /* g_spu_cnt_llar */
+#define SPU_TS_OVR_N   4   /* t_ls_ovr_n */
+#define SPU_TS_OVR     5   /* t_ls_ovr */
+#define SPU_TS_MFC     6   /* s_mfc_recent */
+#define SPU_TS_MEMO    7   /* t_lookup_memo */
+#define SPU_TS_DCACHE  8   /* t_dcache */
+#define SPU_TS_RECENT  9   /* t_recent (spu_drain.c) */
+#define SPU_TS_DC     10   /* g_spu_cnt_dc */
+#define SPU_TS_WJ_W   11   /* t_w (wwsjob_native.c) */
+#define SPU_TS_WJ_CAP 12   /* g_wwsjob_capture_ctx */
+#define SPU_TS_LLFAIL 13   /* g_spu_cnt_llfail */
+#define SPU_TS_WJ_TRACE 14 /* t_trace (wwsjob_native.c) */
+#if PS3RECOMP_SPU_CTX_TRAMP && (defined(__x86_64__) || defined(_M_X64)) && !defined(_WIN32)
+/* This thread's identity: pthread_self(). Declared const so a function that
+ * touches several of these variables asks once. (Flight 42 keyed on %fs:0, the
+ * FreeBSD TCB self pointer -- it reads 0 on the PS5, so nothing ever bound and
+ * every access took the slow path.) */
+void* spu_thread_ptr(void) __attribute__((const));
+void* spu_ts_bind(const spu_context* c, int slot, void* tls);
+#  define SPU_TS(c, slot, var) \
+    ((c) && (c)->ts_owner == spu_thread_ptr() && (c)->ts_slot[slot] \
+        ? (__typeof__(&(var)))(c)->ts_slot[slot] \
+        : (__typeof__(&(var)))spu_ts_bind((c), (slot), (void*)&(var)))
+#else
+#  define SPU_TS(c, slot, var) (&(var))
+#endif
 
 /* Central per-transfer hooks (stubbed in spu_drain.c until their milestones). */
 void yz_lockstep_tick(spu_context* ctx);             /* round-robin token gate */
@@ -1058,6 +1155,10 @@ static inline void spu_pchist_tick(const spu_context* ctx)
  * drain step (SPU_LOCKSTEP, SPU_STEPTRACE, SPURS_PM_FLOW, ...) turn it off
  * too (spu_drain.c). */
 extern volatile int g_spu_direct;                /* spu_drain.c: -1 unread, 0 off, 1 on */
+/* spu_lifter --const-bi: a known-target `bi` may jump directly (not while the
+ * interrupt-return registers are saved: the resolver restores them). */
+extern volatile int g_spu_const_bi;              /* spu_drain.c: SPU_CONST_BI, default on */
+#define SPU_CONST_BI_OK(ctx) (g_spu_const_bi > 0 && !(ctx)->irq_saved)
 extern uint8_t g_spu_stack_reset_hint[1024];     /* spu_channels.c, by (entry >> 2) & 1023 */
 void spu_direct_init(void);
 #if defined(__clang__) && defined(__has_attribute)

@@ -49,6 +49,7 @@ _Static_assert(sizeof(ucontext_t) > 64,
 #endif
 
 extern PPU_THREAD_LOCAL ppu_context* g_active_ctx;
+extern void ps3_ppu_active_mirror_reset(void);   /* ppu_loader.cpp: after every store to g_active_ctx */
 
 /* Host stack of each fiber. The guest stack is separate: it holds the guest's own frames, this one the host frames of
  * the lifted code and of the trampoline. */
@@ -478,9 +479,9 @@ s32 cellFiberPpuRunFibers(CellFiberPpuScheduler* scheduler)
 
         ppu_context* saved_active = g_active_ctx;
         t_cur        = f;
-        g_active_ctx = &f->ctx;
+        g_active_ctx = &f->ctx; ps3_ppu_active_mirror_reset();
         host_resume(s, f);       /* back here when f blocks, yields or ends */
-        g_active_ctx = saved_active;
+        g_active_ctx = saved_active; ps3_ppu_active_mirror_reset();
         t_cur        = NULL;
 
         LOCK();
