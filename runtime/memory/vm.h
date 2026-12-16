@@ -28,6 +28,9 @@
   #include <windows.h>
 #else
   #include <sys/mman.h>
+  #ifndef MAP_NORESERVE
+  #define MAP_NORESERVE 0   /* Linux's overcommit hint; FreeBSD (the PS5) has none */
+  #endif
   #include <signal.h>
   #include <unistd.h>
 #endif
@@ -141,7 +144,30 @@ static inline uint32_t vm_host_page_size(void)
  * -----------------------------------------------------------------------*/
 extern uint8_t* vm_base;
 
-#ifndef _WIN32
+#if defined(__PROSPERO__)
+/* The PS5: guest memory is a platform virtual range (port/guest_arena.h), which
+ * libc's mprotect refuses; committing goes to ps5_vrange_commit (direct memory
+ * in 64 KiB units, or a protection change for what is backed). Taking access
+ * away is skipped: ps5_vrange_decommit would zero the units, and a page left
+ * readable is harmless here. */
+#include <ps5platform/shm.h>
+/* Guest addresses below this are one premapped direct-memory block, already
+ * read/write (port/guest_arena.h guest_arena_premap; 0 = none): a commit must
+ * not map 64 KiB units over it. Weak, so one definition however many units
+ * include this header. */
+__attribute__((weak)) uint32_t g_vm_premap_end = 0;
+static inline int vm__mprotect_pages(uint32_t addr, uint32_t size, int prot)
+{
+    if (prot == PROT_NONE) return 0;
+    const uint64_t u = 0x10000u;
+    uint64_t a0 = (uint64_t)addr & ~(u - 1u);
+    const uint64_t a1 = ((uint64_t)addr + size + u - 1u) & ~(u - 1u);
+    if (a1 <= g_vm_premap_end) return 0;          /* wholly inside the premapped block */
+    if (a0 < g_vm_premap_end) a0 = g_vm_premap_end;
+    const int p = ((prot & PROT_READ) ? PS5_SHM_READ : 0) | ((prot & PROT_WRITE) ? PS5_SHM_WRITE : 0);
+    return ps5_vrange_commit(vm_base + a0, (size_t)(a1 - a0), p) == 0 ? 0 : -1;
+}
+#elif !defined(_WIN32)
 /* mprotect over the host pages covering [addr, addr+size). */
 static inline int vm__mprotect_pages(uint32_t addr, uint32_t size, int prot)
 {

@@ -83,6 +83,7 @@ typedef struct {
     ps3_ft_rec* buf;
     char path[1024];
     struct { uint64_t t0, t1; uint32_t lr, n; } us[PS3_FT_TIDS];   /* usleep run being merged */
+    uint64_t trig_len;   /* PS3_FTRACE=trigger:<seconds>:<path>: window length, armed by ps3_ft_trigger() */
     char names[PS3_FT_TIDS][28];
 } ps3_ft_state;
 
@@ -146,8 +147,16 @@ static inline int ps3_ft_init(void)
     const char* e = getenv("PS3_FTRACE");
     double start = 0, secs = 0;
     int used = 0;
+    /* trigger:<seconds>:<path>: the window opens at ps3_ft_trigger() (the PS5 title calls it
+     * on L3+R3, beside the sampler), not at a time after boot */
+    int trig = 0;
+    if (e && !strncmp(e, "trigger:", 8)) {
+        trig = 1;
+        if (sscanf(e + 8, "%lf:%n", &secs, &used) < 1 || !used || secs <= 0) used = 0;
+        else used += 8;
+    }
     if (e && *e) {
-        if (sscanf(e, "%lf:%lf:%n", &start, &secs, &used) < 2 || !used || secs <= 0) {
+        if (trig ? !used : (sscanf(e, "%lf:%lf:%n", &start, &secs, &used) < 2 || !used || secs <= 0)) {
             fprintf(stderr, "[ftrace] PS3_FTRACE=<start s>:<seconds>:<path>, got '%s'\n", e);
         } else {
             snprintf(s->path, sizeof s->path, "%s", e + used);
@@ -164,6 +173,7 @@ static inline int ps3_ft_init(void)
                 s->base = ps3_ft_now();
                 s->start = s->base + (uint64_t)(start * 1e9);
                 s->end = s->start + (uint64_t)(secs * 1e9);
+                if (trig) { s->trig_len = (uint64_t)(secs * 1e9); s->start = s->end = ~0ull; }
                 atexit(ps3_ft_dump_atexit);
                 fprintf(stderr, "[ftrace] recording %.1f s from t=%.1f s into %s\n", secs, start, s->path);
                 on = 2;
@@ -172,6 +182,17 @@ static inline int ps3_ft_init(void)
     }
     __atomic_store_n(&s->on, on, __ATOMIC_RELEASE);
     return on == 2;
+}
+
+/* PS3_FTRACE=trigger:...: open the window now (once). */
+static inline void ps3_ft_trigger(void)
+{
+    ps3_ft_state* s = &g_ps3_ft;
+    if (__atomic_load_n(&s->on, __ATOMIC_ACQUIRE) != 2 || !s->trig_len || s->start != ~0ull) return;
+    const uint64_t t = ps3_ft_now();
+    s->end = t + s->trig_len;
+    __atomic_store_n(&s->start, t, __ATOMIC_RELEASE);
+    fprintf(stderr, "[ftrace] triggered: recording %.1f s into %s\n", (double)s->trig_len / 1e9, s->path);
 }
 
 /* The hook guard: one load when off. */

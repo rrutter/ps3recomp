@@ -79,6 +79,9 @@ static vm_preserve_stats_t s_pstats;
 #define BUMP() __atomic_add_fetch(&s_global, 1, __ATOMIC_ACQ_REL)
 #define COUNT(f, n) __atomic_add_fetch(&s_stats.f, (n), __ATOMIC_RELAXED)
 
+#if defined(__PROSPERO__)
+int32_t sceKernelMprotect(const void* address, size_t length, int protection);
+#endif
 static uintptr_t host_of(uint64_t ea) { return (uintptr_t)vm_base + (uintptr_t)ea; }
 
 static int protect(size_t first, size_t count, int writable)
@@ -88,6 +91,11 @@ static int protect(size_t first, size_t count, int writable)
 #ifdef _WIN32
     DWORD old;
     return VirtualProtect(at, bytes, writable ? PAGE_READWRITE : PAGE_READONLY, &old) ? 0 : -1;
+#elif defined(__PROSPERO__)
+    /* The PS5: guest memory is direct memory in a platform virtual range, which
+     * libc's mprotect refuses (vm.h); the kernel's own call changes it, in
+     * 16 KiB pages. 1 = CPU read, 2 = CPU write. */
+    return sceKernelMprotect(at, bytes, writable ? 0x3 : 0x1) == 0 ? 0 : -1;
 #else
     return mprotect(at, bytes, writable ? (PROT_READ | PROT_WRITE) : PROT_READ);
 #endif
@@ -273,6 +281,9 @@ int vm_watch_enable(void)
 #else
     long v = sysconf(_SC_PAGESIZE);
     s_page = v > 0 ? (uint64_t)v : 4096;
+#if defined(__PROSPERO__)
+    if (s_page < 0x4000) s_page = 0x4000;   /* the kernel protects in 16 KiB pages, whatever libc reports */
+#endif
 #endif
     for (s_shift = 0; (UINT64_C(1) << s_shift) < s_page; ++s_shift) {}
     s_pages = (size_t)(SPACE >> s_shift);
@@ -456,6 +467,16 @@ static void forget(uint32_t addr, uint32_t size, int writable)
         }
     }
     if (forgotten) COUNT(forgotten, forgotten);
+}
+
+/* The host pages of the range writable again, whatever the watch believes of
+ * them (for a caller that found the watch not working on this host). */
+void vm_watch_force_writable(uint32_t ea, uint32_t len)
+{
+    size_t first, last;
+    if (!s_state || !span(ea, len, &first, &last)) return;
+    forget(ea, len, 1);
+    protect(first, last - first + 1, 1);
 }
 
 static void forget_host(const void* host, size_t size, int writable)

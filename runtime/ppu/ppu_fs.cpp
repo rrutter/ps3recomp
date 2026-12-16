@@ -15,6 +15,7 @@
  */
 #define PPU_NO_INLINE_STORES   /* declares its own out-of-line vm_write32/64 below */
 #include "../memory/vm_watch_hooks.h"
+#include "../memory/vm_watch_io.h"
 #include <errno.h>
 #include "ppu_recomp.h"      /* ppu_context */
 #include "../../libs/filesystem/edat.h"
@@ -150,6 +151,26 @@ extern "C" void ps3_vfs_ps3game_fallback(char* path, size_t cap);
  * prefixes are stripped; the rest is appended to the root. */
 static void host_path(char* out, size_t cap, const char* guest)
 {
+    /* PS3_VFS_FILE_OVERRIDE=<end of guest path>=<host file> (test tool, off by default): a guest path that
+     * ends so is served from the host file instead, so a test can change one data file (e.g. a game's
+     * options file) without touching the game's own copy. */
+    { static int s_ov = -1; static char s_end[256], s_host[1024];
+      if (s_ov < 0) {
+          const char* e = getenv("PS3_VFS_FILE_OVERRIDE"); const char* eq = e ? strchr(e, '=') : NULL;
+          s_ov = 0;
+          if (eq && eq > e && (size_t)(eq - e) < sizeof s_end && strlen(eq + 1) < sizeof s_host) {
+              memcpy(s_end, e, (size_t)(eq - e)); s_end[eq - e] = '\0'; strcpy(s_host, eq + 1); s_ov = 1;
+              fprintf(stderr, "[fs] PS3_VFS_FILE_OVERRIDE: guest paths ending in '%s' read from %s\n", s_end, s_host);
+          }
+      }
+      if (s_ov && guest) {
+          const size_t pl = strlen(guest), el = strlen(s_end);
+          if (pl >= el && strcmp(guest + pl - el, s_end) == 0 && strlen(s_host) < cap) {
+              snprintf(out, cap, "%s", s_host);
+              fprintf(stderr, "[fs] override: %s -> %s\n", guest, s_host);
+              return;
+          }
+      } }
     if (guest && (strcmp(guest, "/dev/null") == 0 || strcmp(guest, "dev/null") == 0)) {
 #ifdef _WIN32
         snprintf(out, cap, "NUL");
@@ -387,7 +408,14 @@ static void cellFsOpen(ppu_context* ctx)
           { const char* want = ps3_env_once("FS_STACK");
             if (want && *want && strstr(gpath, want)) ydkj_host_bt("fs-open");
           } }
-      else fprintf(stderr, "[fs] open '%s' -> fd %d\n", gpath, fd); }
+      /* The first 64 opens, then quiet (FS_LOG=1: every one). Heavenly Sword
+       * reopens its level WAD once per chunk it streams -- ~2200 opens loading
+       * the prologue -- and on the PS5 each line was its own unbuffered write
+       * to the USB drive the game was reading from (flight 28: ~54 opens/s
+       * there against ~750/s on the PC). */
+      else { static int _n = 0;
+             if (PS3_LOG_FIRST(_n, 64) || ps3_env_once("FS_LOG"))
+                 fprintf(stderr, "[fs] open '%s' -> fd %d\n", gpath, fd); } }
     if (ps3_env_once("PS3_FSLOG_BT") && strstr(gpath, ".usm")) {
         /* Resolve to GUEST functions (raw host RVAs are useless here): this tells us
          * which criMv/criFs function opened the movie, so the reader-attach path
@@ -540,7 +568,7 @@ static void cellFsRead(ppu_context* ctx)
     fs_prefault(buf, nbytes);
     fs_set_dir(fd, f, 1);
     vm_note_write(buf, (size_t)nbytes);   /* kernel write into guest memory */
-    size_t n = fread(vm_base + buf, 1, (size_t)nbytes, f);   /* raw bytes, no swap */
+    size_t n = vm_watch_fread(vm_base + buf, (size_t)nbytes, f);   /* raw bytes, no swap */
     vm_note_write_check(n < (size_t)nbytes && ferror(f) && errno == EFAULT, "cellFsRead");
     /* PS3_FSLOG_EOF=<fd>,<bytes>: report end-of-file past <bytes> on one descriptor.
      * The intro cinematic is 28 seconds and this port renders it at a few frames
@@ -1152,7 +1180,7 @@ static void fs_aio_submit(ppu_context* ctx, bool write)
         if (HOST_FSEEK64(f, offset) == 0) {
             if (!write) vm_note_write(buf, (size_t)size);   /* kernel write into guest memory */
             n = write ? fwrite(vm_base + buf, 1, (size_t)size, f)
-                      : fread(vm_base + buf, 1, (size_t)size, f);
+                      : vm_watch_fread(vm_base + buf, (size_t)size, f);
             if (!write) vm_note_write_check(n < (size_t)size && ferror(f) && errno == EFAULT, "cellFs aio read");
         }
         if (write) fflush(f);
@@ -1205,7 +1233,7 @@ static void fs_io_with_offset(ppu_context* ctx, int write)
     const int64_t pos = (int64_t)HOST_FTELL64(f);
     if (HOST_FSEEK64(f, offset) == 0)
         n = write ? fwrite(vm_base + buf, 1, (size_t)size, f)
-                  : fread(vm_base + buf, 1, (size_t)size, f);
+                  : vm_watch_fread(vm_base + buf, (size_t)size, f);
     if (pos >= 0) HOST_FSEEK64(f, pos);
     HOST_UNLOCKFILE(f);
     if (ps3_env_once("PS3_FSLOG"))

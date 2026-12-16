@@ -104,6 +104,44 @@ s32 cellSyncMutexInitialize(CellSyncMutex* mutex)
     return CELL_OK;
 }
 
+/* SYNC_MUTEX_STATS=1: contended cellSyncMutexLock calls by mutex (Havok's queue lock on
+ * main, suggestions.md row 16): how many waited, how long, how many host yields. Every
+ * 2 s, [syncmx] lines per mutex. The clock is read only when a lock is not served at
+ * once, so an uncontended lock costs one predictable branch. */
+#include "ps3emu/ps3_ftrace.h"
+struct SyncMxStat { uint32_t ea; uint64_t n, ns, yields, max_ns; };
+static struct SyncMxStat s_mx[8];
+static uint64_t s_mx_last;
+static int sync_mx_stats(void){ static int v=-1; if(v<0){const char*e=getenv("SYNC_MUTEX_STATS"); v=(e&&*e=='1');} return v; }
+static void sync_mx_note(uint32_t ea, uint64_t ns, uint64_t yields)
+{
+    struct SyncMxStat* s = 0;
+    for (int i = 0; i < 8; i++) {
+        uint32_t cur = __atomic_load_n(&s_mx[i].ea, __ATOMIC_RELAXED);
+        if (cur == ea) { s = &s_mx[i]; break; }
+        if (!cur) { uint32_t z = 0;
+            if (__atomic_compare_exchange_n(&s_mx[i].ea, &z, ea, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) || z == ea) { s = &s_mx[i]; break; } }
+    }
+    if (s) {
+        __atomic_add_fetch(&s->n, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&s->ns, ns, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&s->yields, yields, __ATOMIC_RELAXED);
+        uint64_t m = __atomic_load_n(&s->max_ns, __ATOMIC_RELAXED);
+        while (ns > m && !__atomic_compare_exchange_n(&s->max_ns, &m, ns, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    }
+    const uint64_t now = ps3_ft_now();
+    uint64_t last = __atomic_load_n(&s_mx_last, __ATOMIC_RELAXED);
+    if (!last) { __atomic_compare_exchange_n(&s_mx_last, &last, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED); return; }
+    if (now - last < 2000000000ull || !__atomic_compare_exchange_n(&s_mx_last, &last, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+    for (int i = 0; i < 8; i++) {
+        if (!s_mx[i].ea) continue;
+        const uint64_t n = __atomic_exchange_n(&s_mx[i].n, 0, __ATOMIC_RELAXED), w = __atomic_exchange_n(&s_mx[i].ns, 0, __ATOMIC_RELAXED);
+        const uint64_t y = __atomic_exchange_n(&s_mx[i].yields, 0, __ATOMIC_RELAXED), mx = __atomic_exchange_n(&s_mx[i].max_ns, 0, __ATOMIC_RELAXED);
+        if (n) fprintf(stderr, "[syncmx] mutex 0x%08X: %llu contended locks, %.2f ms waited, %llu yields, max %.3f ms (last 2 s)\n",
+                       s_mx[i].ea, (unsigned long long)n, (double)w / 1e6, (unsigned long long)y, (double)mx / 1e6);
+    }
+}
+
 s32 cellSyncMutexLock(CellSyncMutex* mutex)
 {
     unsigned int _ea = (unsigned int)(uintptr_t)mutex;
@@ -127,14 +165,17 @@ s32 cellSyncMutexLock(CellSyncMutex* mutex)
     }
     /* Wait until it is served. */
     int spins = 0;
+    uint64_t mx_t0 = 0, mx_yields = 0;
     for (;;) {
         g = sync_bswap32(atomic_load(&mutex->lock));
         if ((uint16_t)(g >> 16) == ticket) {
+            if (mx_t0) sync_mx_note(_ea, ps3_ft_now() - mx_t0, mx_yields);
             if (sync_trace()) fprintf(stderr, "[SYNC] LOCK    ea=0x%08X tid=%lu ticket=%u\n",
                                       _ea, SYNC_TID(), ticket);
             return CELL_OK;
         }
-        if (++spins > 1000) { SYNC_YIELD(); spins = 0; }
+        if (!mx_t0 && sync_mx_stats()) mx_t0 = ps3_ft_now();
+        if (++spins > 1000) { SYNC_YIELD(); spins = 0; mx_yields++; }
     }
 }
 

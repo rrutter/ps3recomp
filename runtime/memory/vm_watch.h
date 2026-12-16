@@ -90,6 +90,8 @@ typedef struct {
                            * protection (pinned) */
 } vm_watch_stats_t;
 void vm_watch_stats(vm_watch_stats_t* out);
+/* The host pages of the range writable again, watched or not. */
+void vm_watch_force_writable(uint32_t ea, uint32_t len);
 
 /* Preservation (copy on first write), for a consumer that reads guest memory
  * after it was released to the guest but needs it as of one moment:

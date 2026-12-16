@@ -145,6 +145,8 @@ int64_t sys_mutex_create(ppu_context* ctx)
     return CELL_OK;
 }
 
+static void pol_forget(sys_mutex_info* m);   /* MUTEX_POLITE, below */
+
 /* ---------------------------------------------------------------------------
  * sys_mutex_destroy
  *
@@ -188,6 +190,7 @@ int64_t sys_mutex_destroy(ppu_context* ctx)
     pthread_mutex_destroy(&m->mtx);
 #endif
 
+    if (m->polite) pol_forget(m);
     m->active = 0;
     mtx_table_unlock();
     return CELL_OK;
@@ -252,6 +255,422 @@ static void mutex_watch_leave(int slot)
 }
 #endif
 
+/* MUTEX_SLOW=1: every 2 s, the 8 costliest (mutex, waiter, holder) pairs by time
+ * spent waiting for a lock (waits >= 0.5 ms), with the holder's lock call site:
+ * names which thread and which code keeps a hot mutex. */
+static void mutex_slow_note(uint32_t id, const char* name, uint64_t tid, uint32_t lr,
+                            uint64_t own, uint32_t own_lr, unsigned long long us)
+{
+    if (us < 500) return;
+    enum { N = 128 };
+    static struct { uint32_t id, lr, own_lr; uint64_t tid, own; unsigned long long n, us, max; char name[9]; } tab[N];
+    static volatile long lk; static unsigned long long win;
+    extern unsigned long long ps3_qpc_us(void);
+    while (__atomic_exchange_n(&lk, 1, __ATOMIC_ACQUIRE)) {}
+    uint32_t h = (id * 2654435761u) ^ (uint32_t)own * 40503u ^ own_lr ^ (uint32_t)tid * 977u;
+    for (int k = 0; k < 16; k++) {
+        int i = (int)((h + k) & (N - 1));
+        if (!tab[i].n || (tab[i].id == id && tab[i].own == own && tab[i].own_lr == own_lr && tab[i].tid == tid)) {
+            if (!tab[i].n) { tab[i].id = id; tab[i].own = own; tab[i].own_lr = own_lr; tab[i].tid = tid; tab[i].lr = lr;
+                             memcpy(tab[i].name, name, 8); tab[i].name[8] = 0; }
+            tab[i].n++; tab[i].us += us; if (us > tab[i].max) tab[i].max = us;
+            break;
+        }
+    }
+    const unsigned long long t = ps3_qpc_us();
+    if (!win) win = t;
+    if (t - win >= 2000000) {
+        win = t;
+        for (int p = 0; p < 8; p++) {
+            int b = -1;
+            for (int i = 0; i < N; i++) if (tab[i].n && (b < 0 || tab[i].us > tab[b].us)) b = i;
+            if (b < 0) break;
+            fprintf(stderr, "[mutex-slow] mutex %u '%s': tid %llu (lr 0x%08X) waited %llu x, %.1f ms (max %.2f) on owner tid %llu locked at lr 0x%08X\n",
+                    tab[b].id, tab[b].name, (unsigned long long)tab[b].tid, tab[b].lr, tab[b].n, tab[b].us / 1000.0,
+                    tab[b].max / 1000.0, (unsigned long long)tab[b].own, tab[b].own_lr);
+            tab[b].n = 0;
+        }
+        memset(tab, 0, sizeof tab);
+    }
+    __atomic_store_n(&lk, 0, __ATOMIC_RELEASE);
+}
+
+/* MUTEX_POLITE=<lr>[,<lr>...] (guest lock call sites, hex): the thread that
+ * locks at these sites holds its mutexes for long stretches and takes them
+ * again right after releasing them (Heavenly Sword: the FMOD mixer thread,
+ * which keeps FMOD's two DSP locks for the whole SPU mix, most of every
+ * 5.33 ms block on a slow host). Another thread that needs the lock for a few
+ * short sections in a row (a sound start or stop is several) then waits out
+ * one whole mix per section, and with host mutexes the polite thread can even
+ * take the lock back before a waiter has woken (lv2 hands a released mutex to
+ * the first waiter).
+ *
+ * At the FIRST listed site, before the polite thread takes anything, it waits
+ * while another thread is still busy with these mutexes:
+ *   - one of them has a waiter or another owner;
+ *   - another thread released one less than MUTEX_POLITE_GRACE_US ago
+ *     (default 30);
+ *   - MUTEX_POLITE_CODE=<lo>-<hi> (hex guest addresses): that thread is still
+ *     inside this code range (the library the locks belong to: its last call
+ *     site or a return address on its stack is in it) and its release is
+ *     less than MUTEX_POLITE_IN_US old (default 400).
+ * At every listed site it then takes the mutex only if it is free; if not, it
+ * releases the listed mutexes it already holds, waits the same way and starts
+ * over (the guest does nothing between its lock calls, so it cannot tell).
+ * All of it for at most MUTEX_POLITE_CAP_US (default 500) per round of locks.
+ * Only the order in which threads get the locks changes -- every order is one
+ * the guest allows -- so nothing the guest computes under them differs.
+ *
+ * MUTEX_POLITE_LOG=1: every 2 s, the other threads' waits and re-lock gaps and
+ * the polite waits; =2 adds the guest call stack of each long wait; =3 a line
+ * per lock. MUTEX_POLITE_STRETCH_US=<n> (measurement only): the polite thread
+ * keeps its locks at least n us, to model a slower host. */
+#define POL_SITES 4
+#define POL_MTX   4
+static int       s_pol_n = -1;
+static uint32_t  s_pol_lr[POL_SITES];
+static unsigned  s_pol_grace_us = 30, s_pol_in_us = 400, s_pol_cap_us = 500, s_pol_stretch_us, s_pol_log;
+static uint32_t  s_pol_code_lo, s_pol_code_hi;
+static sys_mutex_info* s_pol_mtx[POL_MTX];                 /* the group: mutexes locked at the sites */
+static int       s_pol_nm;
+static sys_mutex_info* s_pol_held[POL_MTX];                /* polite thread only: held from a site */
+static int       s_pol_nheld;
+static volatile uint64_t s_pol_tid;
+static volatile unsigned long long s_pol_foreign_rel_us;   /* last release by another thread */
+static volatile uint64_t s_pol_foreign_rel_tid;
+static const ppu_context* volatile s_pol_foreign_ctx;      /* ... and that thread (static table / main) */
+static unsigned long long s_pol_t_lock0;                   /* polite thread: start of its round */
+static unsigned long long s_pol_deadline;                  /* ... and the end of its courtesy */
+static int       s_pol_stretched = 1;
+/* statistics (MUTEX_POLITE_LOG), guarded by s_pol_slk */
+static volatile long s_pol_slk;
+static struct {
+    unsigned long long f_locks, f_waits, f_wait_us, f_wait_max, gap[10];
+    unsigned long long p_locks, p_waits, p_wait_us, p_wait_max, p_caps, p_backoffs, p_hold_us, win;
+} s_ps;
+static const unsigned s_pol_gap_edge[9] = { 5, 10, 20, 50, 100, 200, 500, 1000, 5000 };
+
+static void pol_parse(void)
+{
+    int n = 0;
+    const char* e = getenv("MUTEX_POLITE");
+    while (e && *e && n < POL_SITES) {
+        char* end; unsigned long v = strtoul(e, &end, 16);
+        if (end == e) break;
+        if (v) s_pol_lr[n++] = (uint32_t)v;
+        if (*end != ',') break;
+        e = end + 1;
+    }
+    if ((e = getenv("MUTEX_POLITE_CODE")) != NULL) {
+        char* end; unsigned long lo = strtoul(e, &end, 16);
+        if (*end == '-') { unsigned long hi = strtoul(end + 1, NULL, 16); if (hi > lo) { s_pol_code_lo = (uint32_t)lo; s_pol_code_hi = (uint32_t)hi; } }
+    }
+    if ((e = getenv("MUTEX_POLITE_GRACE_US")) != NULL)   s_pol_grace_us = (unsigned)atoi(e);
+    if ((e = getenv("MUTEX_POLITE_IN_US")) != NULL)      s_pol_in_us = (unsigned)atoi(e);
+    if ((e = getenv("MUTEX_POLITE_CAP_US")) != NULL)     s_pol_cap_us = (unsigned)atoi(e);
+    if ((e = getenv("MUTEX_POLITE_STRETCH_US")) != NULL) s_pol_stretch_us = (unsigned)atoi(e);
+    if ((e = getenv("MUTEX_POLITE_LOG")) != NULL)        s_pol_log = (unsigned)atoi(e);
+    s_pol_n = n;
+    if (n) fprintf(stderr, "[mutex-polite] %d site(s), first 0x%08X, grace %u us, in code 0x%X-0x%X %u us, cap %u us%s\n",
+                   n, s_pol_lr[0], s_pol_grace_us, s_pol_code_lo, s_pol_code_hi, s_pol_in_us, s_pol_cap_us,
+                   s_pol_stretch_us ? " (STRETCH: measurement)" : "");
+}
+
+/* A destroyed mutex leaves the group (the game makes its FMOD system more than
+ * once). Called with the table lock held. */
+static void pol_forget(sys_mutex_info* m)
+{
+    for (int i = 0; i < s_pol_nm; i++)
+        if (s_pol_mtx[i] == m) { s_pol_mtx[i] = s_pol_mtx[s_pol_nm - 1]; s_pol_nm--; break; }
+    for (int i = 0; i < s_pol_nheld; i++)
+        if (s_pol_held[i] == m) { s_pol_held[i] = s_pol_held[s_pol_nheld - 1]; s_pol_nheld--; break; }
+    m->polite = 0;
+}
+
+static void pol_cpu_relax(void)
+{
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    __builtin_ia32_pause();
+#endif
+}
+
+static void pol_stats_lock(void)   { while (__atomic_exchange_n(&s_pol_slk, 1, __ATOMIC_ACQUIRE)) pol_cpu_relax(); }
+static void pol_stats_unlock(void) { __atomic_store_n(&s_pol_slk, 0, __ATOMIC_RELEASE); }
+
+static void pol_report(unsigned long long now)
+{
+    if (!s_ps.win) s_ps.win = now;
+    if (now - s_ps.win < 2000000) return;
+    s_ps.win = now;
+    fprintf(stderr, "[mutex-polite] others: %llu locks, %llu waited %.1f ms (max %.2f); "
+            "re-lock gaps us <5:%llu <10:%llu <20:%llu <50:%llu <100:%llu <200:%llu <500:%llu <1000:%llu <5000:%llu more:%llu | "
+            "polite: %llu locks, held %.0f ms, %llu waited %.2f ms (max %.0f us, %llu at the cap, %llu step-backs)\n",
+            s_ps.f_locks, s_ps.f_waits, s_ps.f_wait_us / 1000.0, s_ps.f_wait_max / 1000.0,
+            s_ps.gap[0], s_ps.gap[1], s_ps.gap[2], s_ps.gap[3], s_ps.gap[4], s_ps.gap[5], s_ps.gap[6],
+            s_ps.gap[7], s_ps.gap[8], s_ps.gap[9],
+            s_ps.p_locks, s_ps.p_hold_us / 1000.0, s_ps.p_waits, s_ps.p_wait_us / 1000.0,
+            (double)s_ps.p_wait_max, s_ps.p_caps, s_ps.p_backoffs);
+    const unsigned long long w = s_ps.win;
+    memset(&s_ps, 0, sizeof s_ps);
+    s_ps.win = w;
+}
+
+static int pol_host_try(sys_mutex_info* m)
+{
+#ifdef _WIN32
+    return TryEnterCriticalSection(&m->cs) != 0;
+#else
+    return pthread_mutex_trylock(&m->mtx) == 0;
+#endif
+}
+
+static void pol_host_lock(sys_mutex_info* m)
+{
+#ifdef _WIN32
+    EnterCriticalSection(&m->cs);
+#else
+    pthread_mutex_lock(&m->mtx);
+#endif
+}
+
+static void pol_host_unlock(sys_mutex_info* m)
+{
+#ifdef _WIN32
+    LeaveCriticalSection(&m->cs);
+#else
+    pthread_mutex_unlock(&m->mtx);
+#endif
+}
+
+static uint32_t pol_rd32(uint32_t ea)
+{
+    const uint8_t* p = (const uint8_t*)vm_to_host(ea);
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+/* Is that thread inside the MUTEX_POLITE_CODE range: its last call site, or
+ * one of the return addresses up its guest stack (it may be in a callback the
+ * library made, e.g. the game's allocator). Read from another thread while it
+ * runs: a stale frame only makes the answer a little late. */
+static int pol_in_code(const ppu_context* fc)
+{
+    if (!fc || !s_pol_code_hi) return 0;
+    const uint32_t lo = s_pol_code_lo, span = s_pol_code_hi - s_pol_code_lo;
+    if ((uint32_t)fc->lr - lo < span) return 1;
+    uint32_t sp = (uint32_t)fc->gpr[1];
+    if (!vm_is_valid_addr(sp) || !vm_is_valid_addr(sp + 0x17)) return 0;
+    if (pol_rd32(sp + 0x14) - lo < span) return 1;
+    for (int d = 0; d < 24; d++) {
+        const uint32_t prev = pol_rd32(sp + 4);
+        if (prev <= sp || prev - sp > 0x10000 || !vm_is_valid_addr(prev + 0x17)) break;
+        if (pol_rd32(prev + 0x14) - lo < span) return 1;
+        sp = prev;
+    }
+    return 0;
+}
+
+/* The polite thread, holding none of its mutexes: let the others finish, until
+ * s_pol_deadline at the latest. Returns the time it waited. */
+static unsigned long long pol_wait(uint64_t me)
+{
+    extern unsigned long long ps3_qpc_us(void);
+    const unsigned long long t0 = ps3_qpc_us();
+    unsigned long long now = t0;
+    int capped = 0;
+    for (;;) {
+        int busy = 0;
+        for (int i = 0; i < s_pol_nm; i++) {
+            const sys_mutex_info* g = s_pol_mtx[i];
+            if (__atomic_load_n(&g->waiters, __ATOMIC_RELAXED) > 0 ||
+                (g->lock_count > 0 && g->owner_tid != me)) { busy = 1; break; }
+        }
+        if (!busy) {
+            const unsigned long long since = now - __atomic_load_n(&s_pol_foreign_rel_us, __ATOMIC_RELAXED);
+            if (since >= s_pol_grace_us &&
+                !(since < s_pol_in_us && pol_in_code(__atomic_load_n(&s_pol_foreign_ctx, __ATOMIC_RELAXED))))
+                break;
+        }
+        if (now >= s_pol_deadline) { capped = 1; break; }
+        for (int k = 0; k < 16; k++) pol_cpu_relax();
+        now = ps3_qpc_us();
+    }
+    if (s_pol_log) {
+        pol_stats_lock();
+        if (now != t0) { s_ps.p_waits++; s_ps.p_wait_us += now - t0; if (now - t0 > s_ps.p_wait_max) s_ps.p_wait_max = now - t0; }
+        s_ps.p_caps += (unsigned)capped;
+        pol_stats_unlock();
+    }
+    return now - t0;
+}
+
+/* Called at the top of sys_mutex_lock. Returns 1 when the caller is another
+ * thread asking for a polite mutex (its wait is timed for the log); *site is
+ * the index of the polite site the call comes from, or stays -1. */
+static int pol_before_lock(sys_mutex_info* m, uint64_t tid, uint32_t lr, unsigned long long* t_req, int* site)
+{
+    extern unsigned long long ps3_qpc_us(void);
+    for (int i = 0; i < s_pol_n; i++) {
+        if (lr != s_pol_lr[i]) continue;
+        if (!m->polite) {
+            mtx_table_lock();
+            if (!m->polite && s_pol_nm < POL_MTX) { s_pol_mtx[s_pol_nm] = m; m->polite = 1; s_pol_nm++; }
+            mtx_table_unlock();
+        }
+        __atomic_store_n(&s_pol_tid, tid, __ATOMIC_RELAXED);
+        *site = i;
+        if (i == 0 && m->lock_count == 0) {
+            /* a new round of locks */
+            const unsigned long long t0 = ps3_qpc_us();
+            s_pol_deadline = t0 + s_pol_cap_us;
+            const unsigned long long w = pol_wait(tid);
+            s_pol_t_lock0 = t0 + w;
+            s_pol_stretched = 0;
+            if (s_pol_log >= 3) {
+                const ppu_context* fc = __atomic_load_n(&s_pol_foreign_ctx, __ATOMIC_RELAXED);
+                fprintf(stderr, "[mutex-polite-tl] %llu polite lock (waited %llu us) since %llu in %d lr %08X sp %08X\n", t0 + w, w,
+                        t0 + w - s_pol_foreign_rel_us, pol_in_code(fc), fc ? (uint32_t)fc->lr : 0, fc ? (uint32_t)fc->gpr[1] : 0);
+            }
+            if (s_pol_log) { pol_stats_lock(); s_ps.p_locks++; pol_report(t0 + w); pol_stats_unlock(); }
+        }
+        return 0;
+    }
+    if (!m->polite || !s_pol_log || tid == s_pol_tid) return 0;
+    *t_req = ps3_qpc_us();
+    return 1;
+}
+
+/* A polite site: take the mutex only when it is free, never queue behind
+ * another thread's section (the thread would get it the moment that section
+ * ends, in the middle of the other thread's burst). Returns 1 with the host
+ * mutex taken, or 0 for the ordinary blocking lock (the courtesy is used up,
+ * or the state is unusual). */
+static int pol_lock_site(sys_mutex_info* m, uint64_t me)
+{
+    extern unsigned long long ps3_qpc_us(void);
+    if (m->lock_count > 0 && m->owner_tid == me) return 0;       /* recursive re-entry */
+    for (int round = 0; round < 16; round++) {
+        if (pol_host_try(m)) return 1;
+        if (ps3_qpc_us() >= s_pol_deadline) return 0;
+        for (int i = 0; i < s_pol_nheld; i++)
+            if (s_pol_held[i] == m || s_pol_held[i]->owner_tid != me || s_pol_held[i]->lock_count != 1) return 0;
+        /* Step back: nothing listed stays held while the other thread works. */
+        for (int i = s_pol_nheld - 1; i >= 0; i--) {
+            sys_mutex_info* h = s_pol_held[i];
+            h->lock_count = 0; h->owner_tid = 0;
+            pol_host_unlock(h);
+        }
+        const unsigned long long w = pol_wait(me);
+        for (int i = 0; i < s_pol_nheld; i++) {
+            sys_mutex_info* h = s_pol_held[i];
+            pol_host_lock(h);
+            h->owner_tid = me; h->lock_count = 1;
+        }
+        if (s_pol_log >= 3) fprintf(stderr, "[mutex-polite-tl] %llu polite step-back (waited %llu us)\n", ps3_qpc_us(), w);
+        if (s_pol_log) { pol_stats_lock(); s_ps.p_backoffs++; pol_stats_unlock(); }
+    }
+    return 0;
+}
+
+/* MUTEX_POLITE_LOG=4: the polite thread's own call chain at its first site,
+ * the first few rounds (who drives the long hold), and with
+ * MUTEX_POLITE_PEEK=<hex addr> sixteen guest words from there. */
+static void pol_bt_self(const ppu_context* ctx)
+{
+    static int n;
+    if (n >= 4) return;
+    n++;
+    char line[200]; int o = 0;
+    uint32_t sp = (uint32_t)ctx->gpr[1];
+    for (int d = 0; d < 14 && vm_is_valid_addr(sp) && vm_is_valid_addr(sp + 0x17); d++) {
+        const uint32_t prev = pol_rd32(sp + 4);
+        if (prev <= sp || prev - sp > 0x100000 || !vm_is_valid_addr(prev + 0x17)) break;
+        o += snprintf(line + o, sizeof line - (size_t)o, " %08X", pol_rd32(prev + 0x14));
+        sp = prev;
+    }
+    line[o] = 0;
+    fprintf(stderr, "[mutex-polite-self] tid %llu lr %08X r3 %08X r4 %08X <-%s%c", (unsigned long long)ctx->thread_id,
+            (uint32_t)ctx->lr, (uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[4], line, 10);
+    const char* e = getenv("MUTEX_POLITE_PEEK");
+    const uint32_t a = e ? (uint32_t)strtoul(e, NULL, 16) : 0;
+    if (a && vm_is_valid_addr(a) && vm_is_valid_addr(a + 63)) {
+        o = 0;
+        for (int i = 0; i < 16; i++) o += snprintf(line + o, sizeof line - (size_t)o, " %08X", pol_rd32(a + 4u * (uint32_t)i));
+        fprintf(stderr, "[mutex-polite-self] peek %08X:%s%c", a, line, 10);
+    }
+}
+
+static void pol_after_foreign_lock(const ppu_context* ctx, unsigned long long t_req)
+{
+    extern unsigned long long ps3_qpc_us(void);
+    const uint64_t tid = ctx->thread_id;
+    const unsigned long long now = ps3_qpc_us(), w = now - t_req;
+    if (s_pol_log >= 3) {
+        /* MUTEX_POLITE_LOG=3: every lock by another thread, as a timeline. */
+        uint32_t sp = (uint32_t)ctx->gpr[1], c[3] = { 0, 0, 0 };
+        for (int d = 0; d < 3 && sp >= 0x10000; d++) {
+            uint32_t prev = pol_rd32(sp + 4);
+            if (prev <= sp || prev - sp > 0x100000) break;
+            c[d] = pol_rd32(prev + 0x14); sp = prev;
+        }
+        fprintf(stderr, "[mutex-polite-tl] %llu tid %llu lr %08X <- %08X %08X %08X wait %llu us\n",
+                t_req, (unsigned long long)tid, (uint32_t)ctx->lr, c[0], c[1], c[2], w);
+    }
+    if (s_pol_log >= 2 && w >= 500) {
+        /* MUTEX_POLITE_LOG=2: who waited -- the guest return addresses up the
+         * stack (back chain at sp+0, a frame's saved lr at +0x10). */
+        static volatile long n;
+        if (__atomic_add_fetch(&n, 1, __ATOMIC_RELAXED) <= 3000) {
+            char line[256]; int o = 0;
+            uint32_t sp = (uint32_t)ctx->gpr[1];
+            for (int d = 0; d < 12 && sp >= 0x10000 && o < 230; d++) {
+                uint32_t prev = pol_rd32(sp + 4);
+                if (prev <= sp || prev - sp > 0x100000) break;
+                o += snprintf(line + o, sizeof line - (size_t)o, " %08X", pol_rd32(prev + 0x14));
+                sp = prev;
+            }
+            fprintf(stderr, "[mutex-polite-bt] tid %llu %.2f ms lr %08X <-%s\n",
+                    (unsigned long long)tid, w / 1000.0, (uint32_t)ctx->lr, line);
+        }
+    }
+    pol_stats_lock();
+    s_ps.f_locks++;
+    if (w >= 100) { s_ps.f_waits++; s_ps.f_wait_us += w; if (w > s_ps.f_wait_max) s_ps.f_wait_max = w; }
+    if (s_pol_foreign_rel_tid == tid && s_pol_foreign_rel_us) {
+        const unsigned long long gap = t_req - s_pol_foreign_rel_us;
+        int b = 0;
+        while (b < 9 && gap >= s_pol_gap_edge[b]) b++;
+        s_ps.gap[b]++;
+    }
+    pol_stats_unlock();
+}
+
+/* Called in sys_mutex_unlock for a polite mutex, before the host release. */
+static void pol_before_unlock(sys_mutex_info* m, const ppu_context* ctx)
+{
+    const uint64_t tid = ctx->thread_id;
+    if (tid != s_pol_tid) __atomic_store_n(&s_pol_foreign_ctx, ctx, __ATOMIC_RELAXED);
+    extern unsigned long long ps3_qpc_us(void);
+    if (tid != s_pol_tid) {
+        if (m->lock_count == 0) {
+            __atomic_store_n(&s_pol_foreign_rel_tid, tid, __ATOMIC_RELAXED);
+            __atomic_store_n(&s_pol_foreign_rel_us, ps3_qpc_us(), __ATOMIC_RELAXED);
+        }
+        return;
+    }
+    if (m->lock_count != 0) return;
+    for (int i = 0; i < s_pol_nheld; i++)
+        if (s_pol_held[i] == m) { s_pol_held[i] = s_pol_held[s_pol_nheld - 1]; s_pol_nheld--; break; }
+    if (s_pol_stretched) return;
+    s_pol_stretched = 1;                    /* once per lock round: at the first release */
+    if (s_pol_log >= 3) fprintf(stderr, "[mutex-polite-tl] %llu polite unlock\n", ps3_qpc_us());
+    unsigned long long now = ps3_qpc_us();
+    while (s_pol_stretch_us && now - s_pol_t_lock0 < s_pol_stretch_us) {
+        for (int k = 0; k < 32; k++) pol_cpu_relax();
+        now = ps3_qpc_us();
+    }
+    if (s_pol_log) { pol_stats_lock(); s_ps.p_hold_us += now - s_pol_t_lock0; pol_stats_unlock(); }
+}
+
 int64_t sys_mutex_lock(ppu_context* ctx)
 {
     uint32_t mutex_id    = LV2_ARG_U32(ctx, 0);
@@ -276,7 +695,21 @@ int64_t sys_mutex_lock(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_EDEADLK;
     }
 
+    if (s_pol_n < 0) pol_parse();
+    unsigned long long pol_t_req = 0;
+    int pol_site = -1;
+    const int pol_foreign = s_pol_n > 0 ? pol_before_lock(m, caller_tid, (uint32_t)ctx->lr, &pol_t_req, &pol_site) : 0;
+    /* A polite site: take the mutex only if it is free, else step back. */
+    if (pol_site == 0 && s_pol_log >= 4) pol_bt_self(ctx);
+    const int pol_have = (pol_site >= 0 && timeout_us == 0) ? pol_lock_site(m, caller_tid) : 0;
+
     __atomic_add_fetch(&m->waiters, 1, __ATOMIC_SEQ_CST);   /* see sys_mutex_destroy */
+    static int s_slow = -1;
+    if (s_slow < 0) { const char* e = getenv("MUTEX_SLOW"); s_slow = e && *e && *e != '0'; }
+    extern unsigned long long ps3_qpc_us(void);
+    const uint64_t own0 = m->owner_tid; const uint32_t own_lr0 = m->lock_lr;
+    const unsigned long long t_w0 = s_slow ? ps3_qpc_us() : 0;
+    if (pol_have) goto pol_locked;
 #ifdef _WIN32
     if (timeout_us == 0) {
         /* Infinite wait */
@@ -327,6 +760,10 @@ int64_t sys_mutex_lock(ppu_context* ctx)
         }
     } else if (timeout_us == 0) {
         pthread_mutex_lock(&m->mtx);
+    } else if (pthread_mutex_trylock(&m->mtx) == 0) {
+        /* a timed lock tries first: a free mutex costs no clock read (the game's heap lock
+         * is timed, ~50 locks a frame on the PS5 main thread, where a clock read is a system
+         * call). Same outcome as the timed lock taking it at once. */
     } else {
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
@@ -343,10 +780,17 @@ int64_t sys_mutex_lock(ppu_context* ctx)
         }
     }
 #endif
-    __atomic_sub_fetch(&m->waiters, 1, __ATOMIC_SEQ_CST);
-
+pol_locked:
+    /* Owner first: a MUTEX_POLITE watcher must not see "no owner, no waiter"
+     * between the two. */
     m->owner_tid = caller_tid;
     m->lock_count++;
+    m->lock_lr = (uint32_t)ctx->lr;
+    __atomic_sub_fetch(&m->waiters, 1, __ATOMIC_SEQ_CST);
+
+    if (pol_site >= 0 && m->lock_count == 1 && s_pol_nheld < POL_MTX) s_pol_held[s_pol_nheld++] = m;
+    if (s_slow) mutex_slow_note(mutex_id, m->name, caller_tid, (uint32_t)ctx->lr, own0, own_lr0, ps3_qpc_us() - t_w0);
+    if (pol_foreign) pol_after_foreign_lock(ctx, pol_t_req);
     return CELL_OK;
 }
 
@@ -447,6 +891,7 @@ int64_t sys_mutex_unlock(ppu_context* ctx)
     }
 
     m->lock_count--;
+    if (m->polite) pol_before_unlock(m, ctx);
     if (m->lock_count == 0) {
         m->owner_tid = 0;
     }

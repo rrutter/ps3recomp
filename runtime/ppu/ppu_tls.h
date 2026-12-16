@@ -25,4 +25,23 @@
 #  endif
 #endif
 
+/* PS3RECOMP_PPU_CTX_TRAMP: the pending-transfer slot (g_trampoline_fn) in the
+ * context's ctx_tramp_fn instead of a thread-local (see ppu_context.h). Like
+ * PPU_THREAD_LOCAL it is spelled out here, in ppu_context.h and in the
+ * lifter's HEADER_PREAMBLE; the guards make any combination harmless. */
+#if !defined(PS3RECOMP_PPU_CTX_TRAMP)
+#  if defined(__PROSPERO__)
+#    define PS3RECOMP_PPU_CTX_TRAMP 1
+#  else
+#    define PS3RECOMP_PPU_CTX_TRAMP 0
+#  endif
+#endif
+#ifndef PPU_TRAMP
+#  if PS3RECOMP_PPU_CTX_TRAMP
+#    define PPU_TRAMP(c) ((c)->ctx_tramp_fn)
+#  else
+#    define PPU_TRAMP(c) g_trampoline_fn
+#  endif
+#endif
+
 #endif /* PS3RECOMP_PPU_TLS_H */

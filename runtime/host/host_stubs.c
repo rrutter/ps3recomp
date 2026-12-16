@@ -82,6 +82,7 @@ const char* ppu_vfs_root = ".";
  * where most of these are reached from.
  * -----------------------------------------------------------------------*/
 uint32_t g_barrier_sync_watch = 0;
+uint32_t g_st_diag = 0;   /* ppu_loader.cpp's twin */
 
 void lbp_breadcrumb_dump(const char* tag)   { (void)tag; }
 void ppu_log_host_chain(const char* tag)    { (void)tag; }
@@ -123,6 +124,7 @@ void ps3_ww_report_inline(unsigned int addr, unsigned long long val, int width)
 unsigned int ppu_active_lr(void) { return 0; }
 
 PPU_THREAD_LOCAL ppu_context* g_active_ctx = 0;
+void ps3_ppu_active_mirror_reset(void) {}   /* ppu_loader.cpp keeps a per-thread mirror; none here */
 uint32_t g_spu_image_src_ea = 0;
 uint32_t g_spu_image_ls_start = 0;
 uint32_t g_spu_image_span = 0;

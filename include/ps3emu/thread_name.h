@@ -14,6 +14,15 @@
 #include <stdarg.h>
 #include <stdio.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* runtime/platform/thread_place.c: PS3_THREAD_PIN=1 core placement by name */
+void ps3_thread_place(const char* name);
+#ifdef __cplusplus
+}
+#endif
+
 #ifdef _WIN32
 #include <windows.h>
 
@@ -27,12 +36,13 @@ static inline void ps3_thread_name(const char* fmt, ...)
                                                       "SetThreadDescription");
         looked_up = 1;
     }
-    if (!set_desc) return;
     char s[64];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(s, sizeof s, fmt, ap);
     va_end(ap);
+    ps3_thread_place(s);
+    if (!set_desc) return;
     WCHAR w[64];
     int i = 0;
     for (; s[i] && i < 63; i++) w[i] = (WCHAR)(unsigned char)s[i];
@@ -40,7 +50,18 @@ static inline void ps3_thread_name(const char* fmt, ...)
     set_desc(GetCurrentThread(), w);
 }
 #else
-static inline void ps3_thread_name(const char* fmt, ...) { (void)fmt; }
+/* Off Windows the name is not given to the OS (see the top), but it is handed
+ * to ps3_thread_place: the POSIX sampling profiler (PS3_SAMPLE) registers the
+ * threads it samples by name. */
+static inline void ps3_thread_name(const char* fmt, ...)
+{
+    char s[64];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(s, sizeof s, fmt, ap);
+    va_end(ap);
+    ps3_thread_place(s);
+}
 #endif
 
 #endif /* PS3EMU_THREAD_NAME_H */

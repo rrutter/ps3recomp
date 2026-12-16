@@ -168,6 +168,14 @@ int sys_event_queue_push_by_id(uint32_t queue_id,
                                uint64_t source, uint64_t data1,
                                uint64_t data2,  uint64_t data3);
 
+/* Blocking host-side pop by queue id, for the lifted-SPU sys_spu_thread_receive_event
+ * service (stop 0x110 in spu_channels.c). Returns 0 with the event's four words,
+ * CELL_ECANCELED when the queue dies under the wait or *abort becomes nonzero
+ * (polled every 10 ms; may be NULL), CELL_ESRCH for a dead id. */
+int sys_event_queue_pop_blocking_by_id(uint32_t queue_id, uint64_t* source,
+                                       uint64_t* data1, uint64_t* data2, uint64_t* data3,
+                                       volatile int* abort);
+
 /* Resolve an event queue by its ipc_key; returns queue_id (1-based) or 0. */
 uint32_t sys_event_find_queue_by_key(uint64_t key);
 

@@ -161,6 +161,11 @@ static void write_be64(uint32_t addr, uint64_t val)
  *
  * r3 = microseconds
  * -----------------------------------------------------------------------*/
+/* AUDIO_POLL_THREAD=<thread name prefix>: that guest thread's sleeps of a
+ * millisecond or more follow the audio port's blocks instead of the clock
+ * (cellAudio.c, which sets the hook when its mix thread starts). */
+int (*g_usleep_audio_poll)(uint64_t usec);
+
 int64_t sys_timer_usleep(ppu_context* ctx)
 {
     uint64_t usec = LV2_ARG_U64(ctx, 0);
@@ -209,7 +214,9 @@ int64_t sys_timer_usleep(ppu_context* ctx)
           if (!pt_win) pt_win = now;
           else if (now - pt_win >= (unsigned long long)s_pt * 1000000ull) {
             fprintf(stderr, "--- usleep poll sites (last %lds) ---\n", s_pt);
-            for (int k = 0; k < 8; k++) {
+            static int top_n = 0;   /* PS3_POLLTOP_N: how many sites (default 8) */
+            if (!top_n) { const char* e = getenv("PS3_POLLTOP_N"); top_n = e ? atoi(e) : 8; if (top_n <= 0) top_n = 8; }
+            for (int k = 0; k < top_n; k++) {
               int best = -1;
               for (int j = 0; j < pt_used; j++)
                 if (pt_n[j] && (best < 0 || pt_n[j] > pt_n[best])) best = j;
@@ -269,6 +276,21 @@ int64_t sys_timer_usleep(ppu_context* ctx)
       if (_ps > 0 && usec == 1000) { _ps--;
         extern void ppu_log_host_chain(const char*);
         ppu_log_host_chain("usleep1ms"); } }
+
+    if (g_usleep_audio_poll && usec >= 1000) {
+        static const char* s_name; static size_t s_len; static int s_init;
+        if (!__atomic_load_n(&s_init, __ATOMIC_ACQUIRE)) {
+            const char* e = getenv("AUDIO_POLL_THREAD");
+            s_len = e ? strlen(e) : 0; s_name = e;
+            __atomic_store_n(&s_init, 1, __ATOMIC_RELEASE);
+        }
+        const uint64_t tid = ctx->thread_id;
+        if (s_len && tid >= 1 && tid <= PPU_THREAD_MAX &&
+            !strncmp(g_ppu_threads[tid - 1].name, s_name, s_len)) {
+            g_usleep_audio_poll(usec);
+            return CELL_OK;
+        }
+    }
 
 #ifdef _WIN32
     /* Use high-resolution sleep via waitable timer for better precision */

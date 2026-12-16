@@ -22,6 +22,7 @@
 #include "ps3emu/nid.h"   /* ps3_nid_table, ps3_nid_entry */
 #include "ps3emu/milestone.h" /* ps3_msf -- boot milestone log */
 #include "ps3emu/ps3_ftrace.h"   /* PS3_FTRACE: spans of HLE import calls */
+#include "ppu_callprof.h"        /* HS_CALLPROF */
 #include <stdlib.h>       /* getenv */
 #include <stdint.h>
 #include <stdio.h>
@@ -318,8 +319,65 @@ static void hle_top_note(uint32_t nid, const char* name, const ppu_context* ctx,
     for (int j = 0; j < ht_used; j++) ht_n[j] = 0;
 }
 extern "C" uint32_t ppu_prof_resolve_host(void* ra);
+
+/* HS_CALLPROF (ppu_callprof.h): the guest main thread's time inside lv2
+ * syscalls (key 0xFFFF0000 | number) and HLE imports (key = NID), per second.
+ * Written by the main thread only. */
+extern "C" int g_callprof_on = -1;
+extern "C" int g_callprof_depth = 0;
+namespace {
+struct CallProfRow { uint32_t key; uint32_t calls; uint64_t cycles; };
+CallProfRow s_cp[256];
+uint64_t s_cp_cycles, s_cp_calls, s_cp_tsc0, s_cp_n;
+std::chrono::steady_clock::time_point s_cp_t0;
+}
+extern "C" void ppu_callprof_add(uint32_t key, uint64_t cycles)
+{
+    uint32_t h = (key * 2654435761u) & 255u;
+    for (int probe = 0; probe < 256; probe++, h = (h + 1) & 255u) {
+        if (s_cp[h].key == key || s_cp[h].calls == 0) {
+            s_cp[h].key = key; s_cp[h].calls++; s_cp[h].cycles += cycles;
+            break;
+        }
+    }
+    s_cp_cycles += cycles; s_cp_calls++;
+    if (s_cp_tsc0 == 0) { s_cp_tsc0 = __builtin_ia32_rdtsc(); s_cp_t0 = std::chrono::steady_clock::now(); return; }
+    if ((++s_cp_n & 255u) != 0) return;
+    const auto now = std::chrono::steady_clock::now();
+    const double ns = (double)std::chrono::duration_cast<std::chrono::nanoseconds>(now - s_cp_t0).count();
+    if (ns < 1e9) return;
+    const double ns_per_cycle = ns / (double)(__builtin_ia32_rdtsc() - s_cp_tsc0);
+    const double sec = ns / 1e9;
+    /* the six costliest */
+    int top[6] = { -1, -1, -1, -1, -1, -1 };
+    for (int i = 0; i < 256; i++) {
+        if (!s_cp[i].calls) continue;
+        for (int t = 0; t < 6; t++) {
+            if (top[t] < 0 || s_cp[i].cycles > s_cp[top[t]].cycles) {
+                for (int u = 5; u > t; u--) top[u] = top[u - 1];
+                top[t] = i; break;
+            }
+        }
+    }
+    char line[512]; int p = snprintf(line, sizeof line, "[callprof] main: %llu calls, %.1f ms/s in calls;",
+                                     (unsigned long long)s_cp_calls, s_cp_cycles * ns_per_cycle / 1e6 / sec);
+    for (int t = 0; t < 6 && top[t] >= 0 && p < (int)sizeof line - 64; t++) {
+        const CallProfRow& r = s_cp[top[t]];
+        if ((r.key & 0xFFFF0000u) == 0xFFFF0000u)
+            p += snprintf(line + p, sizeof line - p, " sys %u %.1f ms (%u)", r.key & 0xFFFFu,
+                          r.cycles * ns_per_cycle / 1e6 / sec, r.calls);
+        else
+            p += snprintf(line + p, sizeof line - p, " nid 0x%08X %.1f ms (%u)", r.key,
+                          r.cycles * ns_per_cycle / 1e6 / sec, r.calls);
+    }
+    fprintf(stderr, "%s\n", line);
+    for (int i = 0; i < 256; i++) s_cp[i] = CallProfRow{};
+    s_cp_cycles = s_cp_calls = 0; s_cp_tsc0 = __builtin_ia32_rdtsc(); s_cp_t0 = now;
+}
+
 extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
 {
+    PpuCallProf _callprof(ctx->thread_id, nid);
     if (const hle_fast_fn f = hle_fast(nid)) {
         /* The lifted import stub does not save r2, but its caller still runs
          * ld r2,0x28(r1) after the call. The full path's _TocGuard writes the

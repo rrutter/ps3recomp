@@ -56,6 +56,24 @@ static void bump_lock(void)   { pthread_mutex_lock(&s_bump_mtx); }
 static void bump_unlock(void) { pthread_mutex_unlock(&s_bump_mtx); }
 #endif
 
+/* lv2 charges the loaded executable to user memory: its PT_LOAD segments,
+ * each rounded up to 64 KB pages, come out of the same pool sys_memory_allocate
+ * draws from, so sys_memory_get_user_memory_size reports them as used.
+ * Measured on Heavenly Sword against RPCS3: 20.69 MB in use at the game's first
+ * query = 1.56 MB of allocations + 19.06 MB of page-rounded segments (within
+ * one page). Titles size their heaps from that answer; not charging the image
+ * hands them memory the console never had. The loader calls this once with the
+ * page-rounded total of the main executable's PT_LOAD segments; a reload
+ * replaces the previous charge. */
+static uint32_t s_image_charged = 0;   /* survives sys_memory_init: the ELF loads first */
+void sys_memory_set_image_charge(uint32_t bytes)
+{
+    bump_lock();
+    s_total_allocated = s_total_allocated - s_image_charged + bytes;
+    s_image_charged = bytes;
+    bump_unlock();
+}
+
 static void write_be32(uint32_t addr, uint32_t val)
 {
     uint32_t* p = (uint32_t*)vm_to_host(addr);
@@ -606,7 +624,7 @@ void sys_memory_init(lv2_syscall_table* tbl)
     memset(g_sys_mem_containers, 0, sizeof(g_sys_mem_containers));
     memset(g_sys_mmapper_shared, 0, sizeof(g_sys_mmapper_shared));
     g_sys_mem_bump_ptr = 0;
-    s_total_allocated  = 0;
+    s_total_allocated  = s_image_charged;   /* the executable loads before init */
     s_mapper_bump_ptr = SYS_MAPPER_BASE;
     memset(s_mapper_reservations, 0, sizeof(s_mapper_reservations));
     bump_unlock();

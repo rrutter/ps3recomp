@@ -339,6 +339,15 @@ typedef struct {
      * waiting on the command queue never woke. */
     struct { uint32_t spup; uint32_t queue; } evt_bind[8];
     int                 evt_bind_n;
+    /* sys_spu_thread_bind_queue(id, eq, spup): the INBOUND (PPU -> SPU) wiring,
+     * the counterpart of evt_bind[] (the SPU -> PPU outbound side written by
+     * sys_spu_thread_connect_event). A queue the PPU posts work-kicks to is
+     * bound to one of the thread's event ports; the SPU-side
+     * sys_spu_thread_receive_event (stop 0x110, serviced in spu_channels.c's
+     * spu_stop) block-pops THAT queue when its spup argument matches.
+     * Heavenly Sword's FMOD mixer kernel drives its SPU exactly this way. */
+    struct { uint32_t spup; uint32_t queue; } rx_bind[8];
+    int                 rx_bind_n;
 } spu_thread_t;
 
 typedef struct {
@@ -1424,6 +1433,35 @@ static int64_t sys_spu_thread_group_terminate_handler(ppu_context* ctx)
         g->state = SPU_GROUP_STATE_STOPPED;
         g->cause = SPU_GROUP_CAUSE_TERMINATED;
         g->exit_status = status;
+        /* Actually stop the group's lifted SPU threads. Marking the group was
+         * all this did, so a thread parked in a blocking wait (the stop-0x110
+         * receive_event pop, which FMOD's SPU mixer sits in between kicks)
+         * kept running; group_destroy then answered EBUSY and the thread
+         * crashed once its queue and context were torn down underneath it
+         * (Heavenly Sword, FMOD shutdown before the intro cinematic). Every
+         * blocking SPU wait checks stop_request and halts the thread. */
+        for (uint32_t i = 0; i < g->num_threads && i < 8; i++) {
+            if (g->thread_indices[i] >= MAX_SPU_THREADS) continue;
+            spu_thread_t* t = &s_spu_threads[g->thread_indices[i]];
+            if (t->in_use && t->sctx) t->sctx->stop_request = 1;
+        }
+        /* lv2's terminate returns with the threads stopped; callers destroy
+         * the group straight after. Bounded, so a thread that never reaches a
+         * stop point cannot hang the caller (destroy then reports EBUSY). */
+        for (uint32_t i = 0; i < g->num_threads && i < 8; i++) {
+            if (g->thread_indices[i] >= MAX_SPU_THREADS) continue;
+            spu_thread_t* t = &s_spu_threads[g->thread_indices[i]];
+            if (!t->in_use || !t->running || !t->sctx) continue;
+#ifdef _WIN32
+            if (t->finish_event) WaitForSingleObject(t->finish_event, 2000);
+#else
+            struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += 2;
+            pthread_mutex_lock(&t->finish_event.mu);
+            while (!t->finish_event.done &&
+                   pthread_cond_timedwait(&t->finish_event.cv, &t->finish_event.mu, &dl) == 0) {}
+            pthread_mutex_unlock(&t->finish_event.mu);
+#endif
+        }
     }
     fprintf(stderr, "[SPU] group_terminate id=0x%X status=%d\n", id, status);
     fflush(stderr);
@@ -1755,9 +1793,62 @@ static int spu_deliver_user_event(spu_context* spu, uint32_t value)
         if (queue) {
             int rc = sys_event_queue_push_by_id(queue, 0xFFFFFFFF53505501ull,
                 spu->spu_id, ((uint64_t)port << 32) | (value & 0xFFFFFFu), data);
+            /* A full queue answers EBUSY, as lv2 does -- but the SPURS task code
+             * that sends these (Havok's memserv refill request, physics_collide
+             * 0x1A658 -> 0x24A50) ignores the result and parks until the PPU
+             * helper answers. A request lost to a momentarily full queue is then
+             * a permanent deadlock (the PS5 1-1/1-4/2-2 freeze). The PPU helper
+             * drains the queue within microseconds on hardware; here it can be
+             * descheduled. So a SPURS task's send waits for room, up to
+             * SPU_EVT_BUSY_WAIT_MS (default 5000; 0 = answer EBUSY at once). */
+            if (rc != 0 && !spu->spu_group_id) {
+                static int s_wait_ms = -1;
+                if (s_wait_ms < 0) { const char* e = getenv("SPU_EVT_BUSY_WAIT_MS"); s_wait_ms = e ? atoi(e) : 5000; }
+                /* Yield (not sleep) while waiting: the helper empties the queue within
+                 * microseconds once it runs, and a Sleep(1) is a whole timer tick
+                 * (15.6 ms on Windows, ~1 ms+ on the PS5) for every Havok worker
+                 * parked behind it, which the main thread then waits out at the end
+                 * of the physics step (2-2 replay: 35-69 ms stalls in jar bursts).
+                 * SPU_EVT_BUSY_YIELD_US (default 20000) of yielding, then the old
+                 * 1 ms sleeps up to the deadline. SPU_EVT_BUSY_YIELD_US=0 = old loop. */
+                static long s_yield_us = -1;
+                if (s_yield_us < 0) { const char* e = getenv("SPU_EVT_BUSY_YIELD_US"); s_yield_us = e ? atol(e) : 20000; }
+                extern unsigned long long ps3_qpc_us(void);
+                const unsigned long long t0 = ps3_qpc_us();
+                const ULONGLONG deadline = GetTickCount64() + (ULONGLONG)(s_wait_ms > 0 ? s_wait_ms : 0);
+                unsigned tries = 0;
+                while (rc != 0 && s_wait_ms > 0 && GetTickCount64() < deadline) {
+                    if (s_yield_us > 0) Sleep(ps3_qpc_us() - t0 < (unsigned long long)s_yield_us ? 0 : 1);
+                    else Sleep(tries < 16 ? 0 : 1);
+                    tries++;
+                    rc = sys_event_queue_push_by_id(queue, 0xFFFFFFFF53505501ull,
+                        spu->spu_id, ((uint64_t)port << 32) | (value & 0xFFFFFFu), data);
+                }
+                static unsigned long long s_busy, s_busy_us, s_busy_max, s_busy_win;
+                ++s_busy;
+                { const unsigned long long t1 = ps3_qpc_us(), d = t1 - t0;
+                  __atomic_add_fetch(&s_busy_us, d, __ATOMIC_RELAXED);
+                  if (d > s_busy_max) s_busy_max = d;
+                  if (!s_busy_win) s_busy_win = t1;
+                  if (t1 - s_busy_win >= 2000000) {
+                      s_busy_win = t1;
+                      fprintf(stderr, "[spu-evt] full-queue waits: %llu total, %.1f ms waited in the last 2 s (max %.2f ms)\n",
+                              s_busy, s_busy_us / 1000.0, s_busy_max / 1000.0);
+                      s_busy_us = s_busy_max = 0;
+                  } }
+                { static int n; if (n < 40) { n++;
+                    fprintf(stderr, "[spu-evt] SPURS user event port %u -> queue %u was FULL: %s after %u retries"
+                                    " (img=%d value=0x%08X data=0x%08X, #%llu)\n",
+                            port, queue, rc == 0 ? "delivered" : "DROPPED (EBUSY)", tries,
+                            spu->image_id, value, data, s_busy); } }
+            }
             result = rc == 0 ? CELL_OK : CELL_EBUSY;
-        }
-    }
+        } else { static int n; if (n < 20) { n++;
+            fprintf(stderr, "[spu-evt] user event port %u has no queue: ENOTCONN (img=%d grp=0x%X value=0x%08X)\n",
+                    port, spu->image_id, spu->spu_group_id, value); } }
+    } else if (code < 64) { static int n; if (n < 20) { n++;
+        fprintf(stderr, "[spu-evt] user event with no out-mbox data: EINVAL (img=%d value=0x%08X)\n",
+                spu->image_id, value); } }
     if (code < 64) spu_channel_write(&spu->ch_in_mbox, result);
     return 1;
 }
@@ -1804,6 +1895,75 @@ static int64_t sys_spu_thread_connect_event_handler(ppu_context* ctx)
      * CELL_OK. */
     ctx->gpr[3] = t ? 0 : (uint64_t)(int64_t)(int32_t)CELL_ESRCH;
     return (int64_t)ctx->gpr[3];
+}
+
+/* sys_spu_thread_bind_queue(thread_id, queue_id, spup) — lv2 193. Binds an
+ * event queue to one of an SPU thread's event ports as the thread's INBOUND
+ * (PPU -> SPU) event source: what the PPU posts to the queue, the SPU collects
+ * with sys_spu_thread_receive_event (stop 0x110). Previously a silent
+ * CELL_OK stub, so the bind was lost and every later receive_event had nothing
+ * to pop — Heavenly Sword's FMOD SPU mixer spun forever in its receive loop
+ * while the PPU mixer held FMOD's system mutex parked on the reply queue
+ * (mutex 222 owner tid 13, the 2026-11-20 mutex-watch run). */
+static int64_t sys_spu_thread_bind_queue_handler(ppu_context* ctx)
+{
+    uint32_t tid  = (uint32_t)ctx->gpr[3];
+    uint32_t eq   = (uint32_t)ctx->gpr[4];
+    uint32_t spup = (uint32_t)ctx->gpr[5];
+    spu_thread_t* t = spu_find_thread(tid);
+    if (t) {
+        AcquireSRWLockExclusive(&s_spu_port_lock);
+        int slot = -1;
+        for (int i = 0; i < t->rx_bind_n; i++)
+            if (t->rx_bind[i].spup == spup) { slot = i; break; }
+        if (slot < 0 && t->rx_bind_n < 8) slot = t->rx_bind_n++;
+        if (slot >= 0) { t->rx_bind[slot].spup = spup; t->rx_bind[slot].queue = eq; }
+        WakeAllConditionVariable(&s_spu_port_bound);
+        ReleaseSRWLockExclusive(&s_spu_port_lock);
+    }
+    fprintf(stderr, "[SPU] thread_bind_queue tid=0x%X queue=0x%X spup=0x%X%s\n",
+            tid, eq, spup, t ? "" : " (thread not found)");
+    fflush(stderr);
+    ctx->gpr[3] = t ? 0 : (uint64_t)(int64_t)(int32_t)CELL_ESRCH;
+    return (int64_t)ctx->gpr[3];
+}
+
+/* sys_spu_thread_unbind_queue(thread_id, spup) — lv2 194. Drops the inbound
+ * binding made above. */
+static int64_t sys_spu_thread_unbind_queue_handler(ppu_context* ctx)
+{
+    uint32_t tid  = (uint32_t)ctx->gpr[3];
+    uint32_t spup = (uint32_t)ctx->gpr[4];
+    spu_thread_t* t = spu_find_thread(tid);
+    if (t) {
+        AcquireSRWLockExclusive(&s_spu_port_lock);
+        for (int i = 0; i < t->rx_bind_n; i++)
+            if (t->rx_bind[i].spup == spup) {
+                t->rx_bind[i] = t->rx_bind[--t->rx_bind_n];
+                break;
+            }
+        ReleaseSRWLockExclusive(&s_spu_port_lock);
+    }
+    fprintf(stderr, "[SPU] thread_unbind_queue tid=0x%X spup=0x%X%s\n",
+            tid, spup, t ? "" : " (thread not found)");
+    fflush(stderr);
+    ctx->gpr[3] = t ? 0 : (uint64_t)(int64_t)(int32_t)CELL_ESRCH;
+    return (int64_t)ctx->gpr[3];
+}
+
+/* The queue a group SPU thread's sys_spu_thread_receive_event (stop 0x110)
+ * pops for a given spup — the inbound binding written by bind_queue. 0 when
+ * unbound. spu_channels.c's stop-0x110 service calls this. */
+uint32_t ps3_spu_rx_queue_for_spup(uint32_t tid, uint32_t spup)
+{
+    spu_thread_t* t = spu_find_thread(tid);
+    if (!t) return 0;
+    uint32_t q = 0;
+    AcquireSRWLockShared(&s_spu_port_lock);
+    for (int i = 0; i < t->rx_bind_n; i++)
+        if (t->rx_bind[i].spup == spup) { q = t->rx_bind[i].queue; break; }
+    ReleaseSRWLockShared(&s_spu_port_lock);
+    return q;
 }
 
 /* SPU -> PPU outbound mailbox delivery. Installed into spu_channels.c's
@@ -2648,8 +2808,8 @@ void lv2_register_all_syscalls(lv2_syscall_table* tbl)
     lv2_syscall_register(tbl, SYS_SPU_THREAD_SET_SPU_CFG,    sys_spu_thread_set_spu_cfg_handler);
     lv2_syscall_register(tbl, SYS_SPU_THREAD_GET_SPU_CFG,    sys_spu_thread_get_spu_cfg_handler);
     lv2_syscall_register(tbl, SYS_SPU_THREAD_WRITE_SPU_MB,  sys_spu_thread_write_spu_mb_handler);
-    lv2_syscall_register(tbl, SYS_SPU_THREAD_BIND_QUEUE,      sys_spu_thread_stub);
-    lv2_syscall_register(tbl, SYS_SPU_THREAD_UNBIND_QUEUE,    sys_spu_thread_stub);
+    lv2_syscall_register(tbl, SYS_SPU_THREAD_BIND_QUEUE,      sys_spu_thread_bind_queue_handler);
+    lv2_syscall_register(tbl, SYS_SPU_THREAD_UNBIND_QUEUE,    sys_spu_thread_unbind_queue_handler);
     lv2_syscall_register(tbl, SYS_SPU_THREAD_GROUP_CONNECT_EVENT_ALL_THREADS, sys_spu_thread_group_connect_event_all_threads_handler);
 }
 

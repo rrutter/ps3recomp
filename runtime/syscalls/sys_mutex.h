@@ -63,6 +63,8 @@ typedef struct sys_mutex_info {
     uint64_t owner_tid;   /* thread_id of current owner (for recursive/error checking) */
     int      lock_count;  /* recursive lock count */
     volatile int waiters; /* threads blocked acquiring it (sys_mutex_lock, cond re-lock) */
+    uint32_t lock_lr;     /* guest lr of the current owner's lock call (MUTEX_SLOW) */
+    int      polite;      /* a MUTEX_POLITE site locks this mutex (see sys_mutex.c) */
 
 #ifdef _WIN32
     CRITICAL_SECTION cs;

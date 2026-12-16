@@ -23,6 +23,15 @@
 extern "C" {
 #endif
 
+/* A check build (PPU_VMX_VERIFY, see below) also counts the helpers that are still
+ * per-lane scalar code: 6 compares, 7 vminfp / vmaxfp, 8 int <-> float conversions. */
+#if defined(PPU_VMX_VERIFY)
+void ppu_vmx_verify_tick(int kind);
+#define VMX__CENSUS(k) ppu_vmx_verify_tick(k)
+#else
+#define VMX__CENSUS(k) ((void)0)
+#endif
+
 #define VMX_SAT 0x00000001u
 #define VMX_NJ  0x00010000u
 #define VMX_INL static inline
@@ -251,11 +260,35 @@ VMX_INL void vmx_vsro(VMX_D, VMX_A, VMX_B) { VMX_ARGS_PREP; int n = (b[15] >> 3)
     for (int i = 0; i < 16; i++) r[i] = i - n >= 0 ? a[i - n] : 0; VMX_OUT; }
 
 /* ======================================================================
+ * byte moves: vperm, vsldoi, lvsl, lvsr
+ * ====================================================================
+ * These move raw big-endian bytes, so nothing is byte-swapped. The *_ref forms
+ * are what the lifter used to write inline at every site (a byte loop into a
+ * temporary, then a 16-byte copy: ~175 host instructions for a vperm, and a
+ * 16-byte reload of bytes just stored one by one). The SSE forms further down
+ * give the same bytes with two shuffles and a blend (vperm), one palignr
+ * (vsldoi) or one byte add (lvsl / lvsr). tests/test_vmx_fast_exact.c compares
+ * them on random vectors; a PPU_VMX_VERIFY build compares every op a running
+ * game executes. PPU_VMX_LEGACY=1 builds the *_ref forms (the switch back). */
+VMX_INL void vmx_vperm_ref(VMX_D, VMX_A, VMX_B, VMX_C) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
+    for (int i = 0; i < 16; i++) { uint8_t sel = c[i] & 0x1F; r[i] = (sel < 16) ? a[sel] : b[sel - 16]; } VMX_OUT; }
+/* bytes sh .. sh+15 of A:B; sh is the instruction's 4-bit immediate */
+VMX_INL void vmx_vsldoi_ref(VMX_D, VMX_A, VMX_B, unsigned sh) {
+    uint8_t tmp[32]; memcpy(tmp, a_, 16); memcpy(tmp + 16, b_, 16); memcpy(d_, tmp + (sh & 15), 16); }
+/* the permute control vectors for an unaligned load at ea: lvsl = {b, b+1, ..., b+15} with
+ * b = ea & 15; lvsr the same with b = 16 - (ea & 15) */
+VMX_INL void vmx_lvsl_ref(VMX_D, uint64_t ea) { uint8_t b = (uint8_t)(ea & 0xF);
+    for (int i = 0; i < 16; i++) ((uint8_t*)d_)[i] = (uint8_t)(b + i); }
+VMX_INL void vmx_lvsr_ref(VMX_D, uint64_t ea) { uint8_t b = (uint8_t)(16 - (ea & 0xF));
+    for (int i = 0; i < 16; i++) ((uint8_t*)d_)[i] = (uint8_t)(b + i); }
+
+/* ======================================================================
  * floating point
  * ==================================================================== */
 
 #define VMX_FBIN(name, op, flush_in) \
 VMX_INL void name(VMX_D, VMX_A, VMX_B, uint32_t vscr) { VMX_ARGS_PREP; \
+    if (!(flush_in)) VMX__CENSUS(7);                /* vmaxfp / vminfp */ \
     for (int i = 0; i < 4; i++) { uint32_t x = vmx_w(a, i), y = vmx_w(b, i); \
         if (flush_in) { x = vmx_flush(x, vscr); y = vmx_flush(y, vscr); } \
         uint32_t z = vmx_u(op); vmx_sw(r, i, vmx_flush(vmx_vnan2(z, x, y), vscr)); } VMX_OUT; }
@@ -270,8 +303,8 @@ VMX_INL float vmx_minf(float x, float y) {
     if (x == 0 && y == 0) return signbit(x) ? x : y;      /* min(-0,+0) = -0 */
     return x < y ? x : y;
 }
-VMX_FBIN(vmx_vaddfp, vmx_f(x) + vmx_f(y), 1)
-VMX_FBIN(vmx_vsubfp, vmx_f(x) - vmx_f(y), 1)
+VMX_FBIN(vmx_vaddfp_ref, vmx_f(x) + vmx_f(y), 1)
+VMX_FBIN(vmx_vsubfp_ref, vmx_f(x) - vmx_f(y), 1)
 VMX_FBIN(vmx_vmaxfp, vmx_maxf(vmx_f(x), vmx_f(y)), 0)
 VMX_FBIN(vmx_vminfp, vmx_minf(vmx_f(x), vmx_f(y)), 0)
 
@@ -296,12 +329,12 @@ VMX_INL float vmx_fmaf(float x, float z, float y) {
     return fmaf(x, z, y);
 #endif
 }
-VMX_INL void vmx_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
+VMX_INL void vmx_vmaddfp_ref(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
     for (int i = 0; i < 4; i++) {
         float x = vmx_f(vmx_flush(vmx_w(a, i), vscr)), y = vmx_f(vmx_flush(vmx_w(b, i), vscr)),
               z = vmx_f(vmx_flush(vmx_w(c, i), vscr));
         vmx_sw(r, i, vmx_flush(vmx_fix(vmx_u(vmx_fmaf(x, z, y))), vscr)); } VMX_OUT; }
-VMX_INL void vmx_vnmsubfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
+VMX_INL void vmx_vnmsubfp_ref(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
     for (int i = 0; i < 4; i++) {
         float x = vmx_f(vmx_flush(vmx_w(a, i), vscr)), y = vmx_f(vmx_flush(vmx_w(b, i), vscr)),
               z = vmx_f(vmx_flush(vmx_w(c, i), vscr));
@@ -312,8 +345,8 @@ VMX_INL void name(VMX_D, VMX_B, uint32_t vscr) { const uint8_t* b = (const uint8
     for (int i = 0; i < 4; i++) { uint32_t y = vmx_w(b, i); if (flush_in) y = vmx_flush(y, vscr); \
         float f = vmx_f(y); uint32_t z = vmx_u(expr); \
         vmx_sw(r, i, nanmode == 2 ? vmx_flush(vmx_vnan1(z, y), vscr) : vmx_fix(z)); } VMX_OUT; }
-VMX_FUN(vmx_vrefp, 1.0f / f, 1, 2)
-VMX_FUN(vmx_vrsqrtefp, 1.0f / sqrtf(f), 1, 2)
+VMX_FUN(vmx_vrefp_ref, 1.0f / f, 1, 2)
+VMX_FUN(vmx_vrsqrtefp_ref, 1.0f / sqrtf(f), 1, 2)
 VMX_FUN(vmx_vexptefp, exp2f(f), 0, 1)
 VMX_FUN(vmx_vlogefp, log2f(f), 0, 1)
 VMX_FUN(vmx_vrfin, nearbyintf(f), 0, 2)      /* host default rounding: to nearest even */
@@ -321,24 +354,250 @@ VMX_FUN(vmx_vrfiz, truncf(f), 0, 2)
 VMX_FUN(vmx_vrfip, ceilf(f), 1, 2)
 VMX_FUN(vmx_vrfim, floorf(f), 1, 2)
 
+/* ---- SIMD fast paths (x86 SSE4.1; FMA for vmaddfp/vnmsubfp) ----
+ * The scalar helpers above are the exact semantics and stay as *_ref. These
+ * compute four lanes at once and keep the result only when it is certain to be
+ * the reference's; otherwise the whole op is redone by *_ref, so every result
+ * is bit-identical to it (NJ flushing, NaN propagation and the default QNaN
+ * included). Game vector math almost never leaves the fast path.
+ *
+ * When the host result IS the reference's. The reference flushes denormal
+ * inputs (VSCR[NJ]), computes the IEEE result, replaces a NaN result (by a
+ * quieted NaN operand or the default QNaN) and flushes a denormal result. So
+ * with no denormal input, and a result that is neither a NaN nor a denormal,
+ * nothing but the IEEE operation happened, and the host's add / sub / fused
+ * multiply-add / divide / square root is that operation. Infinities need no
+ * test of their own: an infinite input gives an infinite result (the same in
+ * both) or a NaN (inf - inf, inf * 0: caught as a NaN result), and a NaN input
+ * always gives a NaN result. 1/inf and 1/sqrt(inf) are exact zeros in both.
+ * The test is therefore: any input lane denormal, or any result lane denormal
+ * or NaN -> reference. (Until 2026-12-08 every input and the result were each
+ * tested for denormal OR infinity OR NaN, eight instructions a value, three or
+ * four values an op: more test than arithmetic. PPU_VMX_LEGACY=1 builds that
+ * test again.) tests/test_vmx_fast_exact.c runs every op against its *_ref.
+ *
+ * PPU_VMX_SCALAR=1 at compile time keeps the scalar versions only. */
+#if !defined(PPU_VMX_SCALAR) && defined(__SSE4_1__)
+#include <immintrin.h>
+/* The fast paths are always inlined at their ~21.6k call sites; the exact
+ * fallbacks (rare: a denormal, infinite or NaN lane) stay out of line in cold
+ * wrappers. Before, the inlined fallback made each fast path too big to
+ * inline, so every VMX float op was an out-of-line call (one shared copy, which
+ * the in-game profiler charged to the lifted function placed before it,
+ * func_00013554). Same arithmetic, only the code placement changes. */
+#define VMX_FAST static inline __attribute__((always_inline))
+#define VMX_COLD static __attribute__((noinline, cold))
+#ifndef VMX__SLOW_HOOK
+#define VMX__SLOW_HOOK          /* a test counts the ops that left the fast path */
+#endif
+VMX_COLD void vmx__slow_vaddfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) { VMX__SLOW_HOOK; vmx_vaddfp_ref(d_, a_, b_, vscr); }
+VMX_COLD void vmx__slow_vsubfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) { VMX__SLOW_HOOK; vmx_vsubfp_ref(d_, a_, b_, vscr); }
+VMX_COLD void vmx__slow_vrefp(VMX_D, VMX_B, uint32_t vscr) { VMX__SLOW_HOOK; vmx_vrefp_ref(d_, b_, vscr); }
+VMX_COLD void vmx__slow_vrsqrtefp(VMX_D, VMX_B, uint32_t vscr) { VMX__SLOW_HOOK; vmx_vrsqrtefp_ref(d_, b_, vscr); }
+VMX_COLD void vmx__slow_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VMX__SLOW_HOOK; vmx_vmaddfp_ref(d_, a_, b_, c_, vscr); }
+VMX_COLD void vmx__slow_vnmsubfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VMX__SLOW_HOOK; vmx_vnmsubfp_ref(d_, a_, b_, c_, vscr); }
+VMX_FAST __m128i vmx__bswap_mask(void) { return _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12); }
+VMX_FAST __m128 vmx__ld(const void* p) {
+    return _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)p), vmx__bswap_mask()));
+}
+VMX_FAST void vmx__st(void* p, __m128 v) {
+    _mm_storeu_si128((__m128i*)p, _mm_shuffle_epi8(_mm_castps_si128(v), vmx__bswap_mask()));
+}
+#if defined(PPU_VMX_LEGACY)
+/* nonzero when any lane is denormal, infinite or NaN (exponent 0 with a
+ * nonzero mantissa, or exponent 255) */
+VMX_FAST int vmx__special(__m128 v) {
+    const __m128i i = _mm_castps_si128(v);
+    const __m128i e = _mm_and_si128(i, _mm_set1_epi32(0x7F800000));
+    const __m128i m = _mm_and_si128(i, _mm_set1_epi32(0x007FFFFF));
+    const __m128i den = _mm_andnot_si128(_mm_cmpeq_epi32(m, _mm_setzero_si128()), _mm_cmpeq_epi32(e, _mm_setzero_si128()));
+    const __m128i inf = _mm_cmpeq_epi32(e, _mm_set1_epi32(0x7F800000));
+    return _mm_movemask_ps(_mm_castsi128_ps(_mm_or_si128(den, inf)));
+}
+#define VMX__BAD1(b, r)       (vmx__special(b) | vmx__special(r))
+#define VMX__BAD2(a, b, r)    (vmx__special(a) | vmx__special(b) | vmx__special(r))
+#define VMX__BAD3(a, b, c, r) (vmx__special(a) | vmx__special(b) | vmx__special(c) | vmx__special(r))
+#else
+/* A lane's key: 2x - 1 in 32 bits (the doubling drops the sign). Unsigned, a denormal's key
+ * is 1 .. 0x00FFFFFD, a zero's 0xFFFFFFFF, any other value's at least 0x00FFFFFF; so the
+ * smallest key of several values says whether one of them is a denormal. */
+VMX_FAST __m128i vmx__key(__m128 v) {
+    const __m128i i = _mm_castps_si128(v);
+    return _mm_sub_epi32(_mm_add_epi32(i, i), _mm_set1_epi32(1));
+}
+/* nonzero when a lane of kmin is a denormal's key, or a lane of the result r is a NaN */
+VMX_FAST int vmx__bad(__m128i kmin, __m128 r) {
+    const __m128i den = _mm_cmpeq_epi32(_mm_min_epu32(kmin, _mm_set1_epi32(0x00FFFFFE)), kmin);
+    return _mm_movemask_ps(_mm_or_ps(_mm_castsi128_ps(den), _mm_cmpunord_ps(r, r)));
+}
+#define VMX__BAD1(b, r)       vmx__bad(_mm_min_epu32(vmx__key(b), vmx__key(r)), r)
+#define VMX__BAD2(a, b, r)    vmx__bad(_mm_min_epu32(_mm_min_epu32(vmx__key(a), vmx__key(b)), vmx__key(r)), r)
+#define VMX__BAD3(a, b, c, r) vmx__bad(_mm_min_epu32(_mm_min_epu32(vmx__key(a), vmx__key(b)), \
+                                                     _mm_min_epu32(vmx__key(c), vmx__key(r))), r)
+#endif
+VMX_FAST void vmx__f_vaddfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) {
+    const __m128 a = vmx__ld(a_), b = vmx__ld(b_), r = _mm_add_ps(a, b);
+    if (VMX__BAD2(a, b, r)) { vmx__slow_vaddfp(d_, a_, b_, vscr); return; }
+    vmx__st(d_, r);
+}
+VMX_FAST void vmx__f_vsubfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) {
+    const __m128 a = vmx__ld(a_), b = vmx__ld(b_), r = _mm_sub_ps(a, b);
+    if (VMX__BAD2(a, b, r)) { vmx__slow_vsubfp(d_, a_, b_, vscr); return; }
+    vmx__st(d_, r);
+}
+VMX_FAST void vmx__f_vrefp(VMX_D, VMX_B, uint32_t vscr) {
+    const __m128 b = vmx__ld(b_), r = _mm_div_ps(_mm_set1_ps(1.0f), b);
+    if (VMX__BAD1(b, r)) { vmx__slow_vrefp(d_, b_, vscr); return; }
+    vmx__st(d_, r);
+}
+VMX_FAST void vmx__f_vrsqrtefp(VMX_D, VMX_B, uint32_t vscr) {
+    const __m128 b = vmx__ld(b_), r = _mm_div_ps(_mm_set1_ps(1.0f), _mm_sqrt_ps(b));
+    /* a negative input gives a NaN and leaves the fast path */
+    if (VMX__BAD1(b, r)) { vmx__slow_vrsqrtefp(d_, b_, vscr); return; }
+    vmx__st(d_, r);
+}
+#if defined(__FMA__)
+VMX_FAST void vmx__f_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) {   /* a*c + b */
+    const __m128 a = vmx__ld(a_), b = vmx__ld(b_), c = vmx__ld(c_), r = _mm_fmadd_ps(a, c, b);
+    if (VMX__BAD3(a, b, c, r)) { vmx__slow_vmaddfp(d_, a_, b_, c_, vscr); return; }
+    vmx__st(d_, r);
+}
+VMX_FAST void vmx__f_vnmsubfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) {  /* -(a*c - b) */
+    /* -(a*c - b) as written: one fused a*c - b, then the sign flipped. That is
+     * the instruction's own definition, zero signs included (an exact zero
+     * comes out -0, where b - a*c gives +0), and round-to-nearest is
+     * symmetric, so every other result is unchanged. Zero results used to take
+     * the exact path, and w = 0 lanes made that common (swarm q_ppu_runtime.md
+     * #2). Special values still do. */
+    const __m128 a = vmx__ld(a_), b = vmx__ld(b_), c = vmx__ld(c_);
+    const __m128 r = _mm_xor_ps(_mm_fmsub_ps(a, c, b), _mm_set1_ps(-0.0f));
+    if (VMX__BAD3(a, b, c, r)) { vmx__slow_vnmsubfp(d_, a_, b_, c_, vscr); return; }
+    vmx__st(d_, r);
+}
+#else
+VMX_FAST void vmx__f_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { vmx__slow_vmaddfp(d_, a_, b_, c_, vscr); }
+VMX_FAST void vmx__f_vnmsubfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { vmx__slow_vnmsubfp(d_, a_, b_, c_, vscr); }
+#endif
+
+/* the byte moves (see vmx_vperm_ref above). Every source is loaded before the store, so
+ * the destination may alias any of them, as with the temporary of the *_ref forms. */
+VMX_FAST void vmx__f_vperm(VMX_D, VMX_A, VMX_B, VMX_C) {
+    const __m128i va = _mm_loadu_si128((const __m128i*)a_), vb = _mm_loadu_si128((const __m128i*)b_);
+    /* pshufb takes bits 3:0 of a control byte and zeroes the lane when bit 7 is set; the
+     * guest's control bytes may carry anything in bits 7:5, so they are cleared first */
+    const __m128i vc = _mm_and_si128(_mm_loadu_si128((const __m128i*)c_), _mm_set1_epi8(0x1F));
+    const __m128i ra = _mm_shuffle_epi8(va, vc);          /* a[sel & 15] */
+    const __m128i rb = _mm_shuffle_epi8(vb, vc);          /* b[sel & 15] = b[sel - 16] */
+    const __m128i m  = _mm_and_si128(_mm_slli_epi16(vc, 3), _mm_set1_epi8((char)0x80));   /* bit 4 -> bit 7 */
+    _mm_storeu_si128((__m128i*)d_, _mm_blendv_epi8(ra, rb, m));
+}
+/* a macro: palignr's count is an immediate, and it is a literal at every lifted site */
+#define VMX__F_VSLDOI(d_, a_, b_, sh) do { \
+    const __m128i vmx__va = _mm_loadu_si128((const __m128i*)(a_)), vmx__vb = _mm_loadu_si128((const __m128i*)(b_)); \
+    _mm_storeu_si128((__m128i*)(d_), _mm_alignr_epi8(vmx__vb, vmx__va, (sh) & 15)); } while (0)
+VMX_FAST void vmx__f_lvs(VMX_D, unsigned b) {
+    _mm_storeu_si128((__m128i*)d_, _mm_add_epi8(_mm_setr_epi8(0,1,2,3, 4,5,6,7, 8,9,10,11, 12,13,14,15), _mm_set1_epi8((char)b)));
+}
+VMX_FAST void vmx__f_lvsl(VMX_D, uint64_t ea) { vmx__f_lvs(d_, (unsigned)(ea & 0xF)); }
+VMX_FAST void vmx__f_lvsr(VMX_D, uint64_t ea) { vmx__f_lvs(d_, 16u - (unsigned)(ea & 0xF)); }
+
+#if defined(PPU_VMX_VERIFY)
+/* A check build: every op the game executes is computed by the fast form AND by the
+ * reference, compared byte for byte (ppu_vmx_verify_fail on a difference), and the
+ * reference's result is the one stored. The host program provides the two functions
+ * (the Heavenly Sword port: port/ext/hs_vmx_verify.cpp). Slow; never a flight build. */
+void ppu_vmx_verify_fail(const char* op, const void* fast, const void* ref, const void* a, const void* b, const void* c);
+void ppu_vmx_verify_tick(int kind);     /* 0 vperm, 1 vsldoi, 2 lvsl/lvsr, 3 add/sub, 4 madd/nmsub, 5 refp/rsqrte */
+#define VMX_CHK static __attribute__((noinline, unused))
+#define VMX__CHK(op, kind, A, B, C) do { if (memcmp(f, w, 16)) ppu_vmx_verify_fail(op, f, w, A, B, C); \
+    ppu_vmx_verify_tick(kind); memcpy(d_, w, 16); } while (0)
+VMX_CHK void vmx_vaddfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) { uint8_t f[16], w[16];
+    vmx__f_vaddfp(f, a_, b_, vscr); vmx_vaddfp_ref(w, a_, b_, vscr); VMX__CHK("vaddfp", 3, a_, b_, 0); }
+VMX_CHK void vmx_vsubfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) { uint8_t f[16], w[16];
+    vmx__f_vsubfp(f, a_, b_, vscr); vmx_vsubfp_ref(w, a_, b_, vscr); VMX__CHK("vsubfp", 3, a_, b_, 0); }
+VMX_CHK void vmx_vrefp(VMX_D, VMX_B, uint32_t vscr) { uint8_t f[16], w[16];
+    vmx__f_vrefp(f, b_, vscr); vmx_vrefp_ref(w, b_, vscr); VMX__CHK("vrefp", 5, b_, 0, 0); }
+VMX_CHK void vmx_vrsqrtefp(VMX_D, VMX_B, uint32_t vscr) { uint8_t f[16], w[16];
+    vmx__f_vrsqrtefp(f, b_, vscr); vmx_vrsqrtefp_ref(w, b_, vscr); VMX__CHK("vrsqrtefp", 5, b_, 0, 0); }
+VMX_CHK void vmx_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { uint8_t f[16], w[16];
+    vmx__f_vmaddfp(f, a_, b_, c_, vscr); vmx_vmaddfp_ref(w, a_, b_, c_, vscr); VMX__CHK("vmaddfp", 4, a_, b_, c_); }
+VMX_CHK void vmx_vnmsubfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { uint8_t f[16], w[16];
+    vmx__f_vnmsubfp(f, a_, b_, c_, vscr); vmx_vnmsubfp_ref(w, a_, b_, c_, vscr); VMX__CHK("vnmsubfp", 4, a_, b_, c_); }
+VMX_CHK void vmx_vperm(VMX_D, VMX_A, VMX_B, VMX_C) { uint8_t f[16], w[16];
+    vmx__f_vperm(f, a_, b_, c_); vmx_vperm_ref(w, a_, b_, c_); VMX__CHK("vperm", 0, a_, b_, c_); }
+VMX_CHK void vmx_lvsl(VMX_D, uint64_t ea) { uint8_t f[16], w[16];
+    vmx__f_lvsl(f, ea); vmx_lvsl_ref(w, ea); VMX__CHK("lvsl", 2, &ea, 0, 0); }
+VMX_CHK void vmx_lvsr(VMX_D, uint64_t ea) { uint8_t f[16], w[16];
+    vmx__f_lvsr(f, ea); vmx_lvsr_ref(w, ea); VMX__CHK("lvsr", 2, &ea, 0, 0); }
+/* inline: the palignr under test is the one a flight build has at this site */
+#define vmx_vsldoi(dd, aa, bb, sh) do { uint8_t f[16], w[16]; void* const d_ = (dd); \
+    VMX__F_VSLDOI(f, (aa), (bb), (sh)); vmx_vsldoi_ref(w, (aa), (bb), (sh)); VMX__CHK("vsldoi", 1, (aa), (bb), 0); } while (0)
+#elif defined(PPU_VMX_LEGACY)
+#define vmx_vaddfp    vmx__f_vaddfp      /* the fast paths with the pre-2026-12-08 special test */
+#define vmx_vsubfp    vmx__f_vsubfp
+#define vmx_vrefp     vmx__f_vrefp
+#define vmx_vrsqrtefp vmx__f_vrsqrtefp
+#define vmx_vmaddfp   vmx__f_vmaddfp
+#define vmx_vnmsubfp  vmx__f_vnmsubfp
+#define vmx_vperm     vmx_vperm_ref
+#define vmx_vsldoi    vmx_vsldoi_ref
+#define vmx_lvsl      vmx_lvsl_ref
+#define vmx_lvsr      vmx_lvsr_ref
+#else
+#define vmx_vaddfp    vmx__f_vaddfp
+#define vmx_vsubfp    vmx__f_vsubfp
+#define vmx_vrefp     vmx__f_vrefp
+#define vmx_vrsqrtefp vmx__f_vrsqrtefp
+#define vmx_vmaddfp   vmx__f_vmaddfp
+#define vmx_vnmsubfp  vmx__f_vnmsubfp
+#define vmx_vperm     vmx__f_vperm
+#define vmx_vsldoi    VMX__F_VSLDOI
+#define vmx_lvsl      vmx__f_lvsl
+#define vmx_lvsr      vmx__f_lvsr
+#endif
+#else
+#define vmx_vaddfp vmx_vaddfp_ref
+#define vmx_vsubfp vmx_vsubfp_ref
+#define vmx_vrefp vmx_vrefp_ref
+#define vmx_vrsqrtefp vmx_vrsqrtefp_ref
+#define vmx_vmaddfp vmx_vmaddfp_ref
+#define vmx_vnmsubfp vmx_vnmsubfp_ref
+#define vmx_vperm vmx_vperm_ref
+#define vmx_vsldoi vmx_vsldoi_ref
+#define vmx_lvsl vmx_lvsl_ref
+#define vmx_lvsr vmx_lvsr_ref
+#endif
+
+/* dcbt / dcbtst: a prefetch of the 128-byte guest cache block that holds ea (two host
+ * lines). A hint only: nothing the program can observe. The lifter used to drop it; the
+ * original code places these in its hottest loops (Havok's job handlers in Heavenly Sword).
+ * PPU_DCBT_NOP=1 (or PPU_VMX_LEGACY) drops it again. vm_base is the lifted code's own. */
+#if (defined(__SSE__) || defined(_M_X64) || defined(__x86_64__)) && !defined(PPU_DCBT_NOP) && !defined(PPU_VMX_LEGACY)
+#include <xmmintrin.h>
+#define PPU_DCBT(ea) do { const char* ppu__p = (const char*)vm_base + ((uint32_t)(ea) & ~127u); \
+    _mm_prefetch(ppu__p, _MM_HINT_T0); _mm_prefetch(ppu__p + 64, _MM_HINT_T0); } while (0)
+#else
+#define PPU_DCBT(ea) ((void)0)
+#endif
+
 /* int <-> float with a 2^uimm scale. uimm is 5 bits, so 2^-uimm and 2^uimm are
  * normal floats and the scaling is exact: the same results as ldexpf, without
  * a libm call per lane (which also kept these helpers out of line). */
 VMX_INL float vmx_pow2(int e) { return vmx_f((uint32_t)(127 + e) << 23); }
-VMX_INL void vmx_vcfux(VMX_D, VMX_B, unsigned uimm) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16];
+VMX_INL void vmx_vcfux(VMX_D, VMX_B, unsigned uimm) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16]; VMX__CENSUS(8);
     const float s = vmx_pow2(-(int)(uimm & 31u));
     for (int i = 0; i < 4; i++) vmx_sw(r, i, vmx_u((float)vmx_w(b, i) * s)); VMX_OUT; }
-VMX_INL void vmx_vcfsx(VMX_D, VMX_B, unsigned uimm) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16];
+VMX_INL void vmx_vcfsx(VMX_D, VMX_B, unsigned uimm) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16]; VMX__CENSUS(8);
     const float s = vmx_pow2(-(int)(uimm & 31u));
     for (int i = 0; i < 4; i++) vmx_sw(r, i, vmx_u((float)(int32_t)vmx_w(b, i) * s)); VMX_OUT; }
-VMX_INL void vmx_vctsxs(VMX_D, VMX_B, unsigned uimm, uint32_t* vscr) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16];
+VMX_INL void vmx_vctsxs(VMX_D, VMX_B, unsigned uimm, uint32_t* vscr) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16]; VMX__CENSUS(8);
     for (int i = 0; i < 4; i++) { float f = vmx_f(vmx_w(b, i)) * vmx_pow2((int)(uimm & 31u)); int32_t v;
         if (f != f) v = 0;
         else if (f < -2147483648.0f) { v = INT32_MIN; *vscr |= VMX_SAT; }
         else if (f >= 2147483648.0f) { v = INT32_MAX; *vscr |= VMX_SAT; }
         else v = (int32_t)f;
         vmx_sw(r, i, (uint32_t)v); } VMX_OUT; }
-VMX_INL void vmx_vctuxs(VMX_D, VMX_B, unsigned uimm, uint32_t* vscr) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16];
+VMX_INL void vmx_vctuxs(VMX_D, VMX_B, unsigned uimm, uint32_t* vscr) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16]; VMX__CENSUS(8);
     for (int i = 0; i < 4; i++) { float f = vmx_f(vmx_w(b, i)) * vmx_pow2((int)(uimm & 31u)); uint32_t v;
         if (f != f) v = 0;
         else if (f < 0.0f) { v = 0; *vscr |= VMX_SAT; }
@@ -348,7 +607,7 @@ VMX_INL void vmx_vctuxs(VMX_D, VMX_B, unsigned uimm, uint32_t* vscr) { const uin
 
 /* ---- compares; record forms return the CR6 nibble [all, 0, none, 0] ---- */
 #define VMX_CMP(name, cnt, get, set, test) \
-VMX_INL uint32_t name(VMX_D, VMX_A, VMX_B) { VMX_ARGS_PREP; int all = 1, none = 1; \
+VMX_INL uint32_t name(VMX_D, VMX_A, VMX_B) { VMX_ARGS_PREP; int all = 1, none = 1; VMX__CENSUS(6); \
     for (int i = 0; i < cnt; i++) { uint64_t x = get(a, i), y = get(b, i); (void)x; (void)y; int t = (test); \
         all &= t; none &= !t; set(r, i, t ? ~0ull : 0); } VMX_OUT; return (uint32_t)(all << 3 | none << 1); }
 VMX_INL void vmx_sb64(uint8_t* v, int i, uint64_t x) { v[i] = (uint8_t)x; }

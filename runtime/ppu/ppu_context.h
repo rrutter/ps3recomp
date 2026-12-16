@@ -90,15 +90,51 @@ typedef struct ppu_context {
     /* Thread identification */
     uint64_t thread_id;
 
-    /* Reserve address for lwarx/stwcx (load-linked / store-conditional) */
-    uint64_t reserve_addr;
-    uint64_t reserve_value;
-    int      reserve_valid;
+    /* Reserve address for lwarx/stwcx (load-linked / store-conditional).
+     * volatile: shared state, not plain registers. ppu_stwcx32 reads them
+     * through g_active_ctx (not the ctx argument) and other threads break
+     * reservations by writing them. With the lifted functions' ctx marked
+     * __restrict (scripts/restrict_lifted.py) the compiler otherwise drops
+     * "reserve_addr = ea" as a dead store before the later "= 0" -- every
+     * stwcx. then fails and an lwarx/stwcx. loop spins forever (the game
+     * hung on the title screen in func_00275CB4, an atomic increment). */
+    volatile uint64_t reserve_addr;
+    volatile uint64_t reserve_value;
+    volatile int reserve_valid;
 
     /* VRSAVE (SPR 256): software-managed; kept so mfspr returns what mtspr wrote */
     uint32_t vrsave;
 
+    /* PS3RECOMP_PPU_CTX_TRAMP (below): the pending cross-fragment transfer,
+     * kept here instead of in the g_trampoline_fn thread-local. */
+    void (*ctx_tramp_fn)(void*);
+
 } ppu_context;
+
+/* PS3RECOMP_PPU_CTX_TRAMP: the pending-transfer slot lifted code sets and
+ * drains (g_trampoline_fn) lives in the context. On by default on the PS5,
+ * whose SDK builds with -femulated-tls: every thread-local access is a call to
+ * __emutls_get_address, and lifted PPU code tests or sets the slot at ~1.7M
+ * sites (every DRAIN_TRAMPOLINE and cross-fragment branch). A context runs on
+ * one host thread, lifted code passes its own ctx down, and a callback runs
+ * on a fresh, zeroed context of its own -- so its slot starts empty, as the
+ * thread slot did inside callback_trampoline_scope. The PPU twin of
+ * PS3RECOMP_SPU_CTX_TRAMP. Generated code redirects the name in its preamble
+ * (tools/ppu_lifter.py); the runtime uses PPU_TRAMP(ctx). */
+#if !defined(PS3RECOMP_PPU_CTX_TRAMP)
+#  if defined(__PROSPERO__)
+#    define PS3RECOMP_PPU_CTX_TRAMP 1
+#  else
+#    define PS3RECOMP_PPU_CTX_TRAMP 0
+#  endif
+#endif
+#ifndef PPU_TRAMP
+#  if PS3RECOMP_PPU_CTX_TRAMP
+#    define PPU_TRAMP(c) ((c)->ctx_tramp_fn)
+#  else
+#    define PPU_TRAMP(c) g_trampoline_fn
+#  endif
+#endif
 
 /* ---------------------------------------------------------------------------
  * Initialization

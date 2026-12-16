@@ -11,6 +11,7 @@
 #include <string.h>
 #include <stdlib.h>               /* getenv */
 #include "ps3emu/log_first.h"
+#include "ps3emu/ps3_ftrace.h"   /* kinds 25/26: event sends and pushes */
 #ifdef PS3_SYNC_TEST_HOOKS
 extern int ps3_sync_test_hook(const char* point, uint32_t id);
 #define EVT_TEST_HOOK(point, id) ((void)ps3_sync_test_hook((point), (id)))
@@ -153,7 +154,13 @@ static void write_be32(uint32_t addr, uint32_t val)
 
 /* Last event pushed to each queue, for EVT_RECV_KICK. */
 static sys_event_t s_last_evt[SYS_EVENT_QUEUE_MAX];
+static unsigned long long s_pushes[SYS_EVENT_QUEUE_MAX];   /* per queue, for sys_event_queue_dump (racy count: diagnostic) */
 static int s_have_last_evt[SYS_EVENT_QUEUE_MAX];
+/* The last EVQ_RING events pushed to each queue, for the freeze report: which
+ * requests reached a queue just before everything stopped. Racy, diagnostic. */
+#define EVQ_RING 8
+static sys_event_t s_ring[SYS_EVENT_QUEUE_MAX][EVQ_RING];
+static unsigned s_ring_n[SYS_EVENT_QUEUE_MAX];
 
 static uint64_t bswap64(uint64_t v)
 {
@@ -962,8 +969,12 @@ int64_t sys_event_queue_drain(ppu_context* ctx)
 /* Helper to enqueue an event into a queue */
 static int event_queue_push(sys_event_queue_info* q, const sys_event_t* evt)
 {
+    /* PS3_FTRACE kind 26 (instant): an event entered queue who (1-based), a = data1, b = data2 */
+    if (PS3_FT_ON()) { const uint64_t t = ps3_ft_now(); ps3_ft_span(26, (uint32_t)(q - g_sys_event_queues) + 1u, (uint32_t)evt->data1, (uint32_t)evt->data2, t, t); }
     { const int qi = (int)(q - g_sys_event_queues);
-      if (qi >= 0 && qi < SYS_EVENT_QUEUE_MAX) { s_last_evt[qi] = *evt; s_have_last_evt[qi] = 1; } }
+      if (qi >= 0 && qi < SYS_EVENT_QUEUE_MAX) { s_last_evt[qi] = *evt; s_have_last_evt[qi] = 1; s_pushes[qi]++;
+          const unsigned r = s_ring_n[qi]++ % EVQ_RING;
+          s_ring[qi][r] = *evt; } }
     /* EVT_PUSHLOG=<qid>: log every push to that queue with the host caller, to
      * find which producer feeds a queue when nothing logs a port_send. */
     { static int s_q = -1; if (s_q < 0) { const char* e = getenv("EVT_PUSHLOG"); s_q = e ? atoi(e) : 0; }
@@ -1044,6 +1055,69 @@ int sys_event_queue_inject(uint32_t qid, uint64_t source,
     const int rc = event_queue_push(q, &evt);
     event_queue_end(qid);
     return rc;
+}
+
+/* sys_event_queue_pop_blocking_by_id — host-side blocking pop for the SPU-side
+ * sys_spu_thread_receive_event service (stop 0x110, serviced in spu_channels.c's
+ * spu_stop). The PPU-facing receive (sys_event_queue_receive) returns through
+ * guest registers/memory and carries a thicket of title-specific diagnostic
+ * hooks; a lifted SPU thread needs only the bare mechanics: sleep on not_empty
+ * until an event exists, pop it, hand back the four words. Same lock/CV
+ * protocol as the syscall path, including the cancelled/destroyed wake.
+ * Returns 0 on a pop, CELL_ECANCELED when the queue was cancelled or destroyed
+ * under the wait, CELL_ESRCH for a dead id.
+ *
+ * Written for Heavenly Sword (day 6): FMOD's PPU mixer thread kicks its SPU
+ * through port_send(port -> the queue the SPU's receive_event pops); without a
+ * host-side popper the SPU's stop-0x110 was never answerable at all. */
+int sys_event_queue_pop_blocking_by_id(uint32_t queue_id, uint64_t* source,
+                                       uint64_t* d1, uint64_t* d2, uint64_t* d3,
+                                       volatile int* abort)
+{
+    if (queue_id == 0 || queue_id > SYS_EVENT_QUEUE_MAX)
+        return (int)(int32_t)CELL_ESRCH;
+    sys_event_queue_info* q = &g_sys_event_queues[queue_id - 1];
+    if (!q->active)
+        return (int)(int32_t)CELL_ESRCH;
+    /* `abort` (the waiting SPU's stop_request) is polled every 10 ms: a group
+     * terminate must be able to stop a thread parked here, and nothing posts
+     * to the queue to wake it. Returns CELL_ECANCELED with *abort set. */
+#ifdef _WIN32
+    EnterCriticalSection(&q->lock);
+    if (!q->active) { LeaveCriticalSection(&q->lock); return (int)(int32_t)CELL_ESRCH; }
+    q->waiters++;   /* destroy's EBUSY/FORCE decision counts heads, same as the syscall path */
+    while (q->count == 0 && q->active && !q->cancelled && !(abort && *abort))
+        SleepConditionVariableCS(&q->not_empty, &q->lock, 10);
+    q->waiters--;
+    if (q->count == 0) { LeaveCriticalSection(&q->lock); return (int)(int32_t)CELL_ECANCELED; }
+    *source = q->buffer[q->head].source;
+    *d1 = q->buffer[q->head].data1;
+    *d2 = q->buffer[q->head].data2;
+    *d3 = q->buffer[q->head].data3;
+    q->head = (q->head + 1) % q->capacity;
+    q->count--;
+    LeaveCriticalSection(&q->lock);
+#else
+    pthread_mutex_lock(&q->lock);
+    if (!q->active) { pthread_mutex_unlock(&q->lock); return (int)(int32_t)CELL_ESRCH; }
+    q->waiters++;
+    while (q->count == 0 && q->active && !q->cancelled && !(abort && *abort)) {
+        struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl);
+        dl.tv_nsec += 10 * 1000 * 1000;
+        if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
+        pthread_cond_timedwait(&q->not_empty, &q->lock, &dl);
+    }
+    q->waiters--;
+    if (q->count == 0) { pthread_mutex_unlock(&q->lock); return (int)(int32_t)CELL_ECANCELED; }
+    *source = q->buffer[q->head].source;
+    *d1 = q->buffer[q->head].data1;
+    *d2 = q->buffer[q->head].data2;
+    *d3 = q->buffer[q->head].data3;
+    q->head = (q->head + 1) % q->capacity;
+    q->count--;
+    pthread_mutex_unlock(&q->lock);
+#endif
+    return 0;
 }
 
 int64_t sys_event_port_create(ppu_context* ctx)
@@ -1229,6 +1303,8 @@ int64_t sys_event_port_send(ppu_context* ctx)
     uint64_t data1   = LV2_ARG_U64(ctx, 1);
     uint64_t data2   = LV2_ARG_U64(ctx, 2);
     uint64_t data3   = LV2_ARG_U64(ctx, 3);
+    /* PS3_FTRACE kind 25 (instant): PPU thread who sent on port a from guest lr b */
+    if (PS3_FT_ON()) { const uint64_t t = ps3_ft_now(); ps3_ft_span(25, (uint32_t)ctx->thread_id, port_id, (uint32_t)ctx->lr, t, t); }
     static int s_send_stack = -1; if (s_send_stack < 0) s_send_stack = getenv("PS3_EVT_SEND_STACK") != NULL;
     if (s_send_stack) { static unsigned char seen[8]={0}; unsigned pk=port_id&7;
         if(!seen[pk]){ seen[pk]=1; extern void ppu_dump_guest_stack(ppu_context*,const char*);
@@ -1851,4 +1927,29 @@ void sys_event_init(lv2_syscall_table* tbl)
     lv2_syscall_register(tbl, SYS_EVENT_FLAG_SET,      sys_event_flag_set);
     lv2_syscall_register(tbl, SYS_EVENT_FLAG_CLEAR,    sys_event_flag_clear);
     lv2_syscall_register(tbl, SYS_EVENT_FLAG_GET,      sys_event_flag_get);
+}
+
+/* Every live event queue: pending events, receivers waiting, pushes so far and the
+ * last event. A freeze watchdog prints it beside the guest threads: a thread blocked
+ * in a receive on a queue with pending > 0 is our lost wakeup; pending == 0 means
+ * nothing sent the event (the guest's producer never ran, or its send was lost
+ * before the push). Unlocked, best effort. */
+void sys_event_queue_dump(void)
+{
+    for (int i = 0; i < SYS_EVENT_QUEUE_MAX; i++) {
+        const sys_event_queue_info* q = &g_sys_event_queues[i];
+        if (!q->active) continue;
+        fprintf(stderr, "[evq] queue %d '%.8s' type %d: pending %d, waiters %d, pushes %llu, cancelled %d; last src 0x%llX d 0x%llX 0x%llX 0x%llX\n",
+                i + 1, q->name, (int)q->type, q->count, q->waiters, s_pushes[i], q->cancelled,
+                (unsigned long long)s_last_evt[i].source, (unsigned long long)s_last_evt[i].data1,
+                (unsigned long long)s_last_evt[i].data2, (unsigned long long)s_last_evt[i].data3);
+        const unsigned n = s_ring_n[i], k0 = n > EVQ_RING ? n - EVQ_RING : 0;
+        for (unsigned k = k0; k < n; k++) {
+            const sys_event_t* e = &s_ring[i][k % EVQ_RING];
+            fprintf(stderr, "[evq]     push #%u: src 0x%llX d 0x%llX 0x%llX 0x%llX\n", k + 1,
+                    (unsigned long long)e->source, (unsigned long long)e->data1,
+                    (unsigned long long)e->data2, (unsigned long long)e->data3);
+        }
+    }
+    fflush(stderr);
 }
