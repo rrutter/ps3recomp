@@ -1,0 +1,432 @@
+/*
+ * ps3_thread_place: keep the critical host threads together on one CPU die
+ * (PS3_THREAD_PIN=1; called by ps3_thread_name with the thread's name).
+ *
+ * Every SPU job hand-off moves the job list's cache lines between the PPU main
+ * thread and the SPURS workers; on a CPU with two dies (Ryzen 9950X: two
+ * 8-core CCDs, each its own L3) a line crossing dies costs several times a
+ * same-die transfer, and the scheduler is free to scatter the threads. With
+ * the switch on, the threads the frame waits on get one physical core each
+ * (both SMT siblings) on the first L3 domain (PS3_THREAD_PIN=2: the same
+ * threads share that whole die, any core of it -- the scheduler still picks):
+ *     core 0  "spurs kernel"   (light; core 0 also takes the system interrupts)
+ *     core 1  "ppu main"
+ *     core 2  "rsx frame"      (the present / FIFO drain thread, port main.cpp)
+ *     core 3+ "spurs pm"       (the SPURS workers, in start order)
+ * and every other named thread (audio, FMOD, the game's other PPU threads,
+ * timers, ...) is kept OFF that die when there is another. Unnamed threads
+ * (driver, OS) are left alone. The layout is read from Windows, nothing is
+ * hard-coded; with one L3 domain the critical threads still get their own
+ * cores and the rest run anywhere. PS3_THREAD_PIN_LOG=1 prints the placement.
+ */
+#ifdef _WIN32
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static KAFFINITY s_core[64];      /* group-0 physical cores, ascending */
+static int s_ncore;
+static KAFFINITY s_die;           /* the first L3 domain */
+static KAFFINITY s_rest;          /* all group-0 logical CPUs off that die */
+static int s_die_core[64], s_ndie;   /* indexes into s_core on the die */
+static volatile LONG s_pm_next;
+static int s_on = -1, s_log;
+
+static void place_init(void)
+{
+    const char* e = getenv("PS3_THREAD_PIN");
+    s_on = e ? atoi(e) : 0;   /* 1: a core each; 2: the critical threads share the die */
+    const char* l = getenv("PS3_THREAD_PIN_LOG");
+    s_log = l && *l == '1';
+    if (!s_on) return;
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationAll, NULL, &len);
+    char* buf = (char*)malloc(len);
+    if (!buf || !GetLogicalProcessorInformationEx(RelationAll, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &len)) {
+        free(buf); s_on = 0; return;
+    }
+    KAFFINITY all = 0;
+    for (DWORD off = 0; off < len; ) {
+        PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX p = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf + off);
+        if (p->Relationship == RelationProcessorCore && p->Processor.GroupMask[0].Group == 0 && s_ncore < 64) {
+            s_core[s_ncore++] = p->Processor.GroupMask[0].Mask;
+            all |= p->Processor.GroupMask[0].Mask;
+        } else if (p->Relationship == RelationCache && p->Cache.Level == 3 && p->Cache.GroupMask.Group == 0 && !s_die) {
+            s_die = p->Cache.GroupMask.Mask;
+        }
+        off += p->Size;
+    }
+    free(buf);
+    /* cores in ascending order of their lowest logical CPU */
+    for (int i = 0; i < s_ncore; i++)
+        for (int j = i + 1; j < s_ncore; j++)
+            if ((s_core[j] & (0 - s_core[j])) < (s_core[i] & (0 - s_core[i]))) { KAFFINITY t = s_core[i]; s_core[i] = s_core[j]; s_core[j] = t; }
+    if (!s_die) s_die = all;
+    for (int i = 0; i < s_ncore; i++) if ((s_core[i] & s_die) == s_core[i]) s_die_core[s_ndie++] = i;
+    s_rest = all & ~s_die;
+    if (s_ndie < 4) { s_on = 0; return; }   /* too small to dedicate cores */
+    if (s_log) fprintf(stderr, "[pin] %d cores, first L3 die %d cores (mask %llX), rest %llX\n",
+                       s_ncore, s_ndie, (unsigned long long)s_die, (unsigned long long)s_rest);
+}
+
+void ps3_thread_place(const char* name)
+{
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    BOOL pending = FALSE;
+    if (InitOnceBeginInitialize(&once, 0, &pending, NULL) && pending) {
+        place_init();
+        InitOnceComplete(&once, 0, NULL);
+    }
+    if (!s_on || !name) return;
+    KAFFINITY m = 0;
+    if (!strcmp(name, "spurs kernel")) m = s_core[s_die_core[0]];
+    else if (!strcmp(name, "ppu main")) m = s_core[s_die_core[1]];
+    else if (!strcmp(name, "rsx frame")) m = s_core[s_die_core[2]];
+    else if (!strcmp(name, "spurs pm")) {
+        const LONG k = InterlockedIncrement(&s_pm_next) - 1;
+        m = (3 + k < s_ndie) ? s_core[s_die_core[3 + k]] : s_die;   /* more workers than cores: share the die */
+    } else m = s_rest;                       /* everything else off the die (if there is another) */
+    if (s_on == 2 && m != s_rest) m = s_die;   /* mode 2: the die, any core of it */
+    if (!m) return;
+    const KAFFINITY prev = SetThreadAffinityMask(GetCurrentThread(), m);
+    if (s_log) fprintf(stderr, "[pin] %-24s -> %llX%s\n", name, (unsigned long long)m, prev ? "" : " (FAILED)");
+}
+#else
+/* POSIX: no placement, but a portable sampling profiler (the Windows one,
+ * port/ext/hs_prof.cpp, suspends threads; the PS5 build needed its own).
+ *
+ * PS3_SAMPLE=<start s>,<window s>: from <start> seconds after the first named
+ * thread, for <window> seconds, a sampler thread signals every registered
+ * thread (ppu *, rsx frame, spurs *, spu *) with SIGUSR1 about 1000 times a
+ * second; the handler records the interrupted instruction pointer. Then each
+ * thread's top addresses go to stderr as
+ *     [prof] thread <slot> '<name>' samples <n>
+ *     [prof] pc <slot> <hex address> <count>
+ * with "[prof] anchor <hex address of ps3_thread_place>" to undo the load
+ * slide: HS-clean scripts/ps5/prof_resolve.py maps them to function names
+ * with the linked binary's symbol table. SA_RESTART; a sampled thread's
+ * nanosleep can return early, so sleeps shorten a little while it runs. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE   /* REG_RIP */
+#endif
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <ucontext.h>
+#include <sys/mman.h>   /* mincore: the guest-stack walk checks each page first */
+#include "../ppu/ppu_context.h"
+#include "../memory/vm.h"
+
+#define PS_MAXT 48
+#define PS_MAXS 40000   /* a 30 s window at ~1 kHz, with room (Russ's jar trap) */
+#define PS_W 4          /* pc + the first three in-binary stack words */
+static struct { pthread_t t; char name[32]; uint64_t* s; volatile uint32_t n; volatile int ready; uint64_t top; } s_pt[PS_MAXT];
+static volatile int s_npt;
+static __thread int t_ps_slot = -1;
+static int s_ps_on, s_ps_start = 70, s_ps_secs = 20;
+static pthread_once_t s_ps_once = PTHREAD_ONCE_INIT;
+void ps3_thread_place(const char* name);   /* below; its address is the anchor */
+
+/* Guest call stacks of one PPU thread (the game's main thread: the port calls
+ * ps3_prof_gstack_set on it). Each sample of that thread also records its guest
+ * LR and the saved LR of each frame up the PPC back chain (frame = be32 at sp,
+ * saved LR at frame + 0x10), so the resolver gets inclusive time per guest
+ * function, as HS_PROF_GSTACK gives on Windows. Reported as
+ *     [gstk] <count> <lr> <ra1> <ra2> ...    (hex guest addresses, one line per distinct stack;
+ *                                            lr | 0x80000000 = the host pc was in a system library: a wait)
+ * Every guest page is checked with mincore before it is read: a fault here would
+ * end the title. */
+#define PS_GW 24
+static void* volatile s_gs_ctx;
+static volatile int s_gs_slot = -1;
+static uint32_t* s_gs;   /* PS_GW words per sample of that thread, same index as s_pt[slot].s */
+void ps3_prof_gstack_set(void* ctx)
+{
+    if (s_gs_slot >= 0 || t_ps_slot < 0 || !ctx) return;
+    uint32_t* b = (uint32_t*)calloc((size_t)PS_MAXS * PS_GW, sizeof(uint32_t));
+    if (!b) return;
+    s_gs = b; s_gs_ctx = ctx;
+    __atomic_store_n(&s_gs_slot, t_ps_slot, __ATOMIC_RELEASE);
+}
+/* pages already found mapped (the main thread's stack is a few pages: after the
+ * first samples no walk needs a syscall). Guest stacks are never unmapped. */
+static uint64_t s_gs_ok[16];
+static int ps_gpage_ok(uint64_t host, uint64_t* okpage)
+{
+    const uint64_t pg = host & ~(uint64_t)0x3FFF;
+    if (pg == *okpage) return 1;
+    for (int i = 0; i < 16; i++) if (s_gs_ok[i] == pg) { *okpage = pg; return 1; }
+    char v[4];
+    if (mincore((void*)(uintptr_t)pg, 0x4000, (void*)v) != 0) return 0;   /* char* on the PS5, unsigned char* on Linux */
+    static unsigned s_next;
+    s_gs_ok[s_next++ & 15] = pg;
+    *okpage = pg;
+    return 1;
+}
+static void ps_gstack(uint32_t* out)
+{
+    const ppu_context* c = (const ppu_context*)s_gs_ctx;
+    int n = 0;
+    out[n++] = (uint32_t)c->lr;
+    uint32_t sp = (uint32_t)c->gpr[1];
+    uint64_t okpage = 0;
+    for (int d = 0; d < PS_GW - 1 && sp && sp < 0xF0000000u; d++) {
+        const uint64_t f = (uint64_t)(uintptr_t)vm_base + sp;
+        if (!ps_gpage_ok(f, &okpage) || !ps_gpage_ok(f + 7, &okpage)) break;
+        const uint32_t up = __builtin_bswap32(*(const uint32_t*)(uintptr_t)(f + 4));   /* low word of the be64 back chain */
+        if (up <= sp || up - sp > 0x100000u) break;
+        const uint64_t l = (uint64_t)(uintptr_t)vm_base + up + 0x10;
+        if (!ps_gpage_ok(l, &okpage) || !ps_gpage_ok(l + 7, &okpage)) break;
+        out[n++] = __builtin_bswap32(*(const uint32_t*)(uintptr_t)(l + 4));
+        sp = up;
+    }
+}
+
+/* Our binary's neighbourhood (the anchor +-512 MB): a stack word in it is
+ * taken for a return address into our code. */
+static uint64_t s_ps_lo, s_ps_hi;
+static uint64_t ps_sp_of(void* uc)
+{
+#if defined(__FreeBSD__) || defined(__PROSPERO__)
+    return (uint64_t)((ucontext_t*)uc)->uc_mcontext.mc_rsp;
+#elif defined(__linux__) && defined(__x86_64__)
+    return (uint64_t)((ucontext_t*)uc)->uc_mcontext.gregs[REG_RSP];
+#else
+    (void)uc; return 0;
+#endif
+}
+static uint64_t ps_pc_of(void* uc)
+{
+#if defined(__FreeBSD__) || defined(__PROSPERO__)
+    return (uint64_t)((ucontext_t*)uc)->uc_mcontext.mc_rip;
+#elif defined(__linux__) && defined(__x86_64__)
+    return (uint64_t)((ucontext_t*)uc)->uc_mcontext.gregs[REG_RIP];
+#else
+    (void)uc; return 0;
+#endif
+}
+static void ps_on_signal(int sig, siginfo_t* si, void* uc)
+{
+    (void)sig; (void)si;
+    const int k = t_ps_slot;
+    if (k < 0) return;
+    const uint32_t n = s_pt[k].n;
+    if (n >= PS_MAXS) return;
+    const uint64_t pc = ps_pc_of(uc);
+    /* the caller: when the pc is outside our binary (a system library: a wait,
+     * a lock, memcpy...), the first of the top 48 stack words that points
+     * into our binary -- the stack top is always mapped */
+    uint64_t* rec = s_pt[k].s + (size_t)PS_W * n;
+    rec[0] = pc; rec[1] = rec[2] = rec[3] = 0;
+    if (k == s_gs_slot && s_gs) {
+        uint32_t* g = s_gs + (size_t)PS_GW * n;
+        memset(g, 0, PS_GW * sizeof(uint32_t));
+        ps_gstack(g);
+        if (pc < s_ps_lo || pc >= s_ps_hi) g[0] |= 0x80000000u;   /* in a system library: waiting */
+    }
+    if (pc < s_ps_lo || pc >= s_ps_hi) {
+        /* code or data of ours: the resolver tells them apart (the first code
+         * word is the caller, the first data word the object waited on) */
+        /* Only stack that is certainly mapped: from the stack pointer up to the
+         * point this thread registered from (a local of ps3_thread_place, high
+         * on its own stack). A thread on another stack (a fiber) is skipped.
+         * Reading past a stack's end killed the title on the PS5 (flight 13). */
+        const uint64_t spv = ps_sp_of(uc) & ~(uint64_t)7, top = s_pt[k].top;
+        int got = 0;
+        if (spv && top > spv && top - spv < (16u << 20)) {
+            const uint64_t* sp = (const uint64_t*)(uintptr_t)spv;
+            const uint64_t words = (top - spv) / 8u;
+            for (uint64_t i = 0; i < words && i < 64 && got < PS_W - 1; i++)
+                if (sp[i] >= s_ps_lo && sp[i] < s_ps_hi) rec[1 + got++] = sp[i];
+        }
+    }
+    s_pt[k].n = n + 1;
+}
+static int ps_cmp_pair(const void* a, const void* b)
+{
+    const uint64_t* x = (const uint64_t*)a; const uint64_t* y = (const uint64_t*)b;
+    for (int i = 0; i < PS_W; i++) if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
+    return 0;
+}
+static int ps_cmp_gs(const void* a, const void* b)
+{
+    const uint32_t* x = (const uint32_t*)a; const uint32_t* y = (const uint32_t*)b;
+    for (int i = 0; i < PS_GW; i++) if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
+    return 0;
+}
+typedef struct { uint64_t w[PS_W]; uint32_t n; } ps_hit;
+static int ps_cmp_hit(const void* a, const void* b)
+{
+    const uint32_t x = ((const ps_hit*)a)->n, y = ((const ps_hit*)b)->n;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+static void ps_report(void)
+{
+    fprintf(stderr, "[prof] anchor %llx\n", (unsigned long long)(uintptr_t)&ps3_thread_place);
+    for (int k = 0; k < s_npt && k < PS_MAXT; k++) {
+        if (!s_pt[k].ready) continue;
+        const uint32_t n = s_pt[k].n;
+        fprintf(stderr, "[prof] thread %d '%s' samples %u\n", k, s_pt[k].name, n);
+        if (!n) continue;
+        uint64_t* v = s_pt[k].s;
+        qsort(v, n, PS_W * sizeof(uint64_t), ps_cmp_pair);
+        ps_hit* h = (ps_hit*)malloc(sizeof(ps_hit) * n);
+        if (!h) continue;
+        uint32_t m = 0;
+        for (uint32_t i = 0; i < n; ) {
+            uint32_t j = i;
+            while (j < n && !ps_cmp_pair(v + (size_t)PS_W * j, v + (size_t)PS_W * i)) j++;
+            for (int w = 0; w < PS_W; w++) h[m].w[w] = v[(size_t)PS_W * i + w];
+            h[m].n = j - i; m++;
+            i = j;
+        }
+        qsort(h, m, sizeof(ps_hit), ps_cmp_hit);
+        /* up to 6000 lines per thread (the whole hot set, for a link order),
+         * written in one go: one write per line was one USB write per line */
+        const uint32_t lim = m < 6000 ? m : 6000;
+        const size_t cap = (size_t)lim * 96 + 64;
+        char* out = (char*)malloc(cap);
+        if (out) {
+            size_t len = 0;
+            for (uint32_t i = 0; i < lim && len + 96 < cap; i++)
+                len += (size_t)snprintf(out + len, cap - len, "[prof] pc %d %llx %u %llx %llx %llx\n", k,
+                    (unsigned long long)h[i].w[0], h[i].n, (unsigned long long)h[i].w[1],
+                    (unsigned long long)h[i].w[2], (unsigned long long)h[i].w[3]);
+            fwrite(out, 1, len, stderr);
+            free(out);
+        }
+        free(h);
+    }
+    if (s_gs_slot >= 0 && s_gs) {
+        const uint32_t n = s_pt[s_gs_slot].n;
+        qsort(s_gs, n, PS_GW * sizeof(uint32_t), ps_cmp_gs);
+        const size_t cap = (size_t)n * (12 + 9 * PS_GW) + 128;
+        char* out = (char*)malloc(cap);
+        if (out) {
+            size_t len = (size_t)snprintf(out, cap, "[gstk] thread %d '%s' samples %u\n", s_gs_slot, s_pt[s_gs_slot].name, n);
+            for (uint32_t i = 0; i < n; ) {
+                uint32_t j = i;
+                while (j < n && !ps_cmp_gs(s_gs + (size_t)PS_GW * j, s_gs + (size_t)PS_GW * i)) j++;
+                const uint32_t* g = s_gs + (size_t)PS_GW * i;
+                len += (size_t)snprintf(out + len, cap - len, "[gstk] %u", j - i);
+                for (int w = 0; w < PS_GW && g[w]; w++) len += (size_t)snprintf(out + len, cap - len, " %x", g[w]);
+                len += (size_t)snprintf(out + len, cap - len, "\n");
+                i = j;
+            }
+            fwrite(out, 1, len, stderr);
+            free(out);
+        }
+    }
+    fflush(stderr);
+}
+/* PS3_SAMPLE=trigger,<secs>: the window starts at ps3_sample_trigger() (the
+ * PS5 title calls it on L3+R3), once. */
+static volatile int s_ps_trigger;
+void ps3_sample_trigger(void) { __atomic_store_n(&s_ps_trigger, 1, __ATOMIC_RELEASE); }
+static void* ps_sampler(void* arg)
+{
+    (void)arg;
+    if (s_ps_start < 0) {
+        while (!__atomic_load_n(&s_ps_trigger, __ATOMIC_ACQUIRE)) usleep(100000);
+    } else {
+        sleep((unsigned)s_ps_start);
+    }
+    fprintf(stderr, "[prof] sampling %d thread(s) for %d s\n", s_npt, s_ps_secs);
+    struct timespec t0, t;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (;;) {
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        if ((t.tv_sec - t0.tv_sec) >= s_ps_secs) break;
+        const int nt = s_npt;
+        for (int k = 0; k < nt && k < PS_MAXT; k++)
+            if (__atomic_load_n(&s_pt[k].ready, __ATOMIC_ACQUIRE)) pthread_kill(s_pt[k].t, SIGUSR1);
+        usleep(1000);
+    }
+    s_ps_on = 0;
+    usleep(20000);   /* let in-flight handlers finish */
+    ps_report();
+    return NULL;
+}
+static char s_only[256]; static int s_only_set;
+static pthread_once_t s_only_once = PTHREAD_ONCE_INIT;
+static void ps_only_init(void)
+{
+    const char* e = getenv("PS3_SAMPLE_THREADS");
+    if (e && *e) { snprintf(s_only, sizeof s_only, "%s", e); s_only_set = 1; }
+}
+static void ps_init(void)
+{
+    const char* e = getenv("PS3_SAMPLE");
+    if (!e || !*e) return;
+    if (!strncmp(e, "trigger", 7)) {
+        s_ps_start = -1;
+        const char* c = strchr(e, ',');
+        if (c) s_ps_secs = atoi(c + 1);
+    } else if (sscanf(e, "%d,%d", &s_ps_start, &s_ps_secs) < 1) return;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = ps_on_signal;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGUSR1, &sa, NULL) != 0) return;
+    /* The PS5 loads the binary low (0xdc5.... for this anchor): the window's
+     * low end must not wrap below zero (flight 14 matched no stack word). */
+    {
+        const uint64_t a = (uint64_t)(uintptr_t)&ps3_thread_place;
+        s_ps_lo = a > 0x20000000ull + 0x100000ull ? a - 0x20000000ull : 0x100000ull;
+        s_ps_hi = a + 0x20000000ull;
+    }
+    s_ps_on = 1;
+    pthread_t th;
+    if (pthread_create(&th, NULL, ps_sampler, NULL) != 0) { s_ps_on = 0; return; }
+    pthread_detach(th);
+}
+/* A host placement policy (the PS5 title sets it: which CPUs each named
+ * thread may run on). Called for every named thread, on that thread, before
+ * anything else here. */
+void (*ps3_thread_place_hook)(const char* name) = 0;
+void ps3_thread_place(const char* name)
+{
+    if (ps3_thread_place_hook && name) ps3_thread_place_hook(name);
+    pthread_once(&s_ps_once, ps_init);
+    if (!s_ps_on || !name) return;
+    /* PS3_SAMPLE_THREADS=<prefix>,<prefix>,...: only threads whose names start
+     * with one of them (flight 18 froze ~2 s into a window that signalled all
+     * 44 registered threads 1000 times a second). Default: every ppu / spu /
+     * spurs thread and the RSX frame thread. */
+    {
+        /* The list is read once, under its own pthread_once. It used to be read by the first thread
+         * to get here with the "read" mark set BEFORE the text was copied: a thread signing in at the
+         * same moment saw an empty or half-written list, matched nothing and was left out of every
+         * profile of that launch (the render thread in PS5 logs 196 and 228, 2 of 22 profiles). */
+        pthread_once(&s_only_once, ps_only_init);
+        if (s_only_set) {
+            int hit = 0;
+            for (const char* p = s_only; *p && !hit; ) {
+                const char* c = strchr(p, ',');
+                const size_t n = c ? (size_t)(c - p) : strlen(p);
+                if (n && !strncmp(name, p, n)) hit = 1;
+                p = c ? c + 1 : p + n;
+            }
+            if (!hit) return;
+        } else if (strncmp(name, "ppu ", 4) && strncmp(name, "spu", 3) && strncmp(name, "spurs", 5) &&
+                   strcmp(name, "rsx frame") != 0)
+            return;
+    }
+    const int k = __atomic_fetch_add(&s_npt, 1, __ATOMIC_SEQ_CST);
+    if (k >= PS_MAXT) return;
+    s_pt[k].s = (uint64_t*)malloc(PS_W * sizeof(uint64_t) * PS_MAXS);
+    if (!s_pt[k].s) return;
+    snprintf(s_pt[k].name, sizeof s_pt[k].name, "%s", name);
+    s_pt[k].t = pthread_self();
+    { volatile uint64_t here = 0; s_pt[k].top = (uint64_t)(uintptr_t)&here; }
+    t_ps_slot = k;
+    __atomic_store_n(&s_pt[k].ready, 1, __ATOMIC_RELEASE);
+}
+#endif

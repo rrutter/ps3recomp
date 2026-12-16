@@ -42,6 +42,9 @@
 #include <signal.h>
 #include <string.h>
 #include <sys/mman.h>
+#ifndef MAP_NORESERVE
+#define MAP_NORESERVE 0   /* Linux's overcommit hint; FreeBSD (the PS5) has none */
+#endif
 #include <sys/resource.h>
 #include <sys/time.h>
 #include <sys/stat.h>   /* GetFileAttributesA */
@@ -64,6 +67,10 @@
  * compile-time constant there, so this is only ever evaluated at run time. */
 #if defined(__linux__)
 #  define PS3_SUSPEND_SIGNAL (SIGRTMIN + 4)
+#elif defined(__FreeBSD__) || defined(__PROSPERO__)
+/* FreeBSD (the PS5): no runtime-numbered real-time range to stay clear of; SIGUSR2
+ * is otherwise unused by the runtime */
+#  define PS3_SUSPEND_SIGNAL SIGUSR2
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -130,10 +137,18 @@ static ps3_obj*        s_threads;                 /* the thread table head */
 
 static _Thread_local ps3_obj* t_current_thread;   /* set by the trampoline */
 
+static long s_obj_made, s_obj_freed;
 static ps3_obj* obj_new(int kind)
 {
     ps3_obj* o = (ps3_obj*)calloc(1, sizeof *o);
     if (!o) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    {   /* handle objects (events, semaphores, threads) each hold a pthread condvar:
+         * report how many are alive, a climbing count is a leak */
+        const long k = __atomic_add_fetch(&s_obj_made, 1, __ATOMIC_RELAXED);
+        if (k <= 16 || (k & (k - 1)) == 0 || k % 1000 == 0)
+            fprintf(stderr, "[win32compat] handle object #%ld (kind %d), %ld alive\n", k, kind,
+                    k - __atomic_load_n(&s_obj_freed, __ATOMIC_RELAXED));
+    }
     o->magic = OBJ_MAGIC;
     o->kind  = kind;
     o->refs  = 1;
@@ -164,6 +179,7 @@ static void obj_release_locked(ps3_obj* o)
     o->magic = 0;
     pthread_cond_destroy(&o->cv);
     free(o);
+    __atomic_add_fetch(&s_obj_freed, 1, __ATOMIC_RELAXED);
 }
 
 /* Something a waiter might be waiting for changed. Call with s_lock held. */
@@ -1485,6 +1501,15 @@ LPVOID VirtualAlloc(LPVOID address, SIZE_T size, DWORD type, DWORD protect)
 
     if (type & MEM_RESERVE) {
         int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+#if defined(MAP_ALIGNED_SUPER)
+        /* PS3_VA_SUPER=1 (FreeBSD/PS5): place large reservations on a superpage
+         * boundary, so the kernel can promote fully touched 2 MB blocks of guest
+         * memory to one TLB entry. Placement only; contents and protection are
+         * unchanged. PS3_VA_SUPER_REPORT shows whether promotion happens. */
+        { static int s_super = -1;
+          if (s_super < 0) { const char* e = getenv("PS3_VA_SUPER"); s_super = e && *e == '1'; }
+          if (s_super && !address && sz >= (2u << 20)) flags |= MAP_ALIGNED_SUPER; }
+#endif
 #if defined(MAP_FIXED_NOREPLACE)
         if (address) flags |= MAP_FIXED_NOREPLACE;
 #endif
@@ -1514,6 +1539,40 @@ LPVOID VirtualAlloc(LPVOID address, SIZE_T size, DWORD type, DWORD protect)
     }
     SetLastError(ERROR_INVALID_PARAMETER);
     return NULL;
+}
+
+/* Superpage census (PS3_VA_SUPER_REPORT): per reserved region of 2 MB or
+ * more, how many of its resident 4 KB pages the kernel maps as part of a
+ * superpage (mincore's MINCORE_SUPER, FreeBSD). One line per region. */
+void ps3_va_super_report(void)
+{
+#if defined(MINCORE_SUPER)
+    static unsigned char vec[(4096u << 20) / 4096u];   /* one byte per 4 KB page, up to 4 GB */
+    const size_t pg = page_size();
+    void* base[VA_REGIONS]; size_t size[VA_REGIONS]; int n = 0;
+    pthread_mutex_lock(&s_lock);
+    for (int i = 0; i < VA_REGIONS; i++)
+        if (s_regions[i].base && s_regions[i].size >= (2u << 20)) {
+            base[n] = s_regions[i].base; size[n] = s_regions[i].size; n++;
+        }
+    pthread_mutex_unlock(&s_lock);
+    for (int r = 0; r < n; r++) {
+        size_t pages = size[r] / pg;
+        if (pages > sizeof vec) pages = sizeof vec;
+        if (mincore(base[r], pages * pg, (char*)vec) != 0) {
+            fprintf(stderr, "[superpage] region %p: mincore errno %d\n", base[r], errno);
+            continue;
+        }
+        size_t res = 0, sup = 0;
+        for (size_t k = 0; k < pages; k++) {
+            if (vec[k] & MINCORE_INCORE) res++;
+            if (vec[k] & MINCORE_SUPER) sup++;
+        }
+        fprintf(stderr, "[superpage] region %p size %zu MB (2MB-aligned %d): resident %zu MB, in superpages %zu MB\n",
+                base[r], size[r] >> 20, ((uintptr_t)base[r] & ((2u << 20) - 1)) == 0,
+                (res * pg) >> 20, (sup * pg) >> 20);
+    }
+#endif
 }
 
 BOOL VirtualFree(LPVOID address, SIZE_T size, DWORD type)

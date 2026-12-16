@@ -957,6 +957,9 @@ BOOL   DuplicateHandle(HANDLE src_process, HANDLE src, HANDLE dst_process,
  * without parsing /proc, so it reports the total as user time and zero kernel. */
 BOOL   GetThreadTimes(HANDLE h, FILETIME* creation, FILETIME* exit,
                       FILETIME* kernel, FILETIME* user);
+/* The thread's CPU cycles: not kept here; 0 (diagnostics only -- the WWS job
+ * runner's per-module timing log). */
+static inline BOOL QueryThreadCycleTime(HANDLE h, unsigned long long* cycles) { (void)h; *cycles = 0; return 1; }
 
 /* A snapshot of the shim's thread table, which is what TH32CS_SNAPTHREAD gets
  * you here: threads the shim created plus every thread since adopted. Threads
