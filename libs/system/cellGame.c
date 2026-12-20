@@ -25,6 +25,7 @@
 #  include <unistd.h>
 #  include <sys/types.h>
 #  include <sys/statvfs.h>
+#  include <dirent.h>
 #  define HOST_MKDIR(p) mkdir(p, 0755)
 #  define HOST_STAT     stat
 #  define HOST_STAT_T   struct stat
@@ -136,7 +137,7 @@ static int dir_exists(const char* path)
 static s32 content_free_kb(void)
 {
     char path[CELL_GAME_PATH_MAX];
-    snprintf(path, sizeof(path), "%s", s_content_path[0] ? s_content_path : ".");
+    snprintf(path, sizeof(path), "%s", content_root());
     for (;;) {
 #ifdef _WIN32
         ULARGE_INTEGER available;
@@ -587,6 +588,46 @@ static s32 gamedata_stat_callback(const char* tag, u32 version, uint32_t dir_ea,
     return result;
 }
 
+/* isNewData for cellGameDataCheckCreate2: 1 when the title has no game data yet.
+ * A title tells a first install from a damaged one by it: Heavenly Sword, told
+ * "exists" on a brand-new copy, called its data corrupted and "repaired" it
+ * instead of installing. Installed data always has files directly in its folder
+ * (the firmware's PARAM.SFO, or the pictures the title puts there); a folder with
+ * none is what a check or a refused install leaves behind. Anything that cannot
+ * be looked up counts as existing, as before. */
+static uint32_t gamedata_is_new(const char* dir)
+{
+    char path[CELL_GAME_PATH_MAX];
+    int n = snprintf(path, sizeof path, "%s/%s", content_root(), dir);
+    if (n < 0 || (size_t)n >= sizeof path - 2) return 0;
+    uint32_t is_new = 1;
+#ifdef _WIN32
+    strcat(path, "/*");
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(path, &fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        return e == ERROR_PATH_NOT_FOUND || e == ERROR_FILE_NOT_FOUND;
+    }
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) is_new = 0;
+    } while (is_new && FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR* d = opendir(path);
+    if (!d) return errno == ENOENT || errno == ENOTDIR;
+    const struct dirent* e;
+    while (is_new && (e = readdir(d)) != NULL) {
+        char f[CELL_GAME_PATH_MAX * 2];
+        struct stat st;
+        snprintf(f, sizeof f, "%s/%s", path, e->d_name);
+        if (stat(f, &st) == 0 && S_ISREG(st.st_mode)) is_new = 0;
+    }
+    closedir(d);
+#endif
+    return is_new;
+}
+
 s32 cellGameDataCheckCreate2(u32 version, const char* dirName, u32 errDialog,
                              void* funcStat, u32 container)
 {
@@ -597,13 +638,21 @@ s32 cellGameDataCheckCreate2(u32 version, const char* dirName, u32 errDialog,
     if (version != 0 || !dir_ea || !func_opd)
         return CELL_GAME_ERROR_PARAM;
 
-    /* We report existing data (isNewData=0) + ample space; DeS's callback
-     * returns CELL_GAMEDATA_CBRESULT_OK_CANCEL (check-only) -> CELL_OK. */
+    /* DeS's callback returns CELL_GAMEDATA_CBRESULT_OK_CANCEL (check-only) ->
+     * CELL_OK. */
+    const char* dir = (const char*)(vm_base + dir_ea);
+    const uint32_t is_new = gamedata_is_new(dir);
+    printf("[cellGame] DataCheckCreate2: game data of '%s' %s\n", dir, is_new ? "is new" : "exists");
     s32 result = gamedata_stat_callback("DataCheckCreate2", version, dir_ea,
-                                        func_opd, 0);
+                                        func_opd, is_new);
     if (result < 0)
         return CELL_GAME_ERROR_PARAM;   /* callback reported an error */
-    /* OK / OK_CANCEL: succeed (our HLE doesn't create/modify the on-disk data). */
+    /* OK on new data: the firmware makes the folders before it returns. */
+    if (is_new && result == CELL_GAMEDATA_CBRESULT_OK) {
+        char path[CELL_GAME_PATH_MAX];
+        int n = snprintf(path, sizeof path, "%s/%s/USRDIR", content_root(), dir);
+        if (n > 0 && (size_t)n < sizeof path) ensure_dirs(path);
+    }
     return CELL_OK;
 }
 
