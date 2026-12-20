@@ -130,7 +130,9 @@ static int dir_exists(const char* path)
 }
 
 /* Content may not exist on first boot. Query its nearest existing ancestor
- * so installation checks use the destination volume, without creating data. */
+ * so installation checks use the destination volume, without creating data.
+ * Returns -1 when the volume could not be asked (the host's lookup failed with
+ * something other than "no such directory"): that is not a full disk. */
 static s32 content_free_kb(void)
 {
     char path[CELL_GAME_PATH_MAX];
@@ -181,7 +183,7 @@ static s32 content_free_kb(void)
             *slash = 0;
         }
     }
-    return 0;
+    return -1;
 }
 
 /* hddFreeSizeKB as the guest reads it. Games compute hddFreeSizeKB * 1024
@@ -194,12 +196,20 @@ static s32 content_free_kb(void)
  * after the wrap. Here the measured value is kept below 4 GiB, where it
  * cannot wrap and a nearly full disk still reads as one, and RPCS3's figure
  * is reported above it. PS3_GAME_FREE_SPACE_RAW=1 reports the measured
- * value (capped at INT32_MAX KB) always, as before. */
+ * value (capped at INT32_MAX KB) always, as before.
+ * When the free space is unknown (-1) the same figure is reported: 0 made a
+ * brand-new install stop with "not enough free space" on a drive with 400 GB
+ * free (Heavenly Sword on the PS5, where the content folder does not exist yet). */
 #define CELL_GAME_FREE_KB_WRAP     (4 * 1024 * 1024)        /* x1024 = 2^32 */
 #define CELL_GAME_FREE_KB_REPORTED (40 * 1024 * 1024 - 256) /* RPCS3 */
 static s32 content_free_kb_reported(void)
 {
     const s32 kb = content_free_kb();
+    if (kb < 0) {
+        printf("[cellGame] free space of '%s' unknown (errno %d), reporting %d KB\n",
+               s_content_path, errno, CELL_GAME_FREE_KB_REPORTED);
+        return CELL_GAME_FREE_KB_REPORTED;
+    }
     const char* raw = getenv("PS3_GAME_FREE_SPACE_RAW");
     if (raw && *raw && *raw != '0') return kb;
     return kb >= CELL_GAME_FREE_KB_WRAP ? CELL_GAME_FREE_KB_REPORTED : kb;
