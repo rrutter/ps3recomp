@@ -92,8 +92,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* meme=true (hs-env.txt): the frame multiplier, PC builds only (Windows and
- * the SDL path). Compiled out of the PS5 build (the display path) entirely. */
+/* moarframes=true (hs-env.txt): the frame multiplier, PC builds only (Windows
+ * and the SDL path). Compiled out of the PS5 build (the display path)
+ * entirely. */
 #if !defined(PS3RECOMP_VK_DISPLAY) && !defined(__PROSPERO__)
 #define VK_MEME 1
 #include "vulkan/rsx_vk_meme_blend_comp.spv.h"
@@ -2032,7 +2033,7 @@ static int vk_env_on(const char* name)
 #ifdef VK_MEME
 /* The value of environment entry `name`, its name matched without case and
  * both sides trimmed of blanks: hs-env.txt lines go into the environment as
- * they are written ("meme=true", "MEME = on" and "Meme=1" all count).
+ * they are written ("moarframes=true", "MOARFRAMES = on" and "MoarFrames=1" all count).
  * 1 = found. */
 static int vk_meme_lower(int c) { return (c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c; }
 static int vk_meme_env_entry(const char* e, const char* name, char* out, size_t cap)
@@ -2068,20 +2069,22 @@ static int vk_meme_env(const char* name, char* out, size_t cap)
     return found;
 }
 
-/* meme=true / 1 / on / yes: present far more often than the game draws (the
- * real frames, and blends of the last two in between), as fast as the machine
- * can, and count every present on the screen. Nothing else turns it on. */
+/* moarframes=true / 1 / on / yes: present far more often than the game draws
+ * (the real frames, and blends of the last two in between), as fast as the
+ * machine can, and count every present on the screen. Its name in builder
+ * 0.1.4 was meme; that name no longer does anything. Nothing else turns it
+ * on. */
 static int vk_meme_on(void)
 {
     static volatile int s_on = -1;
     int v = __atomic_load_n(&s_on, __ATOMIC_ACQUIRE);
     if (v >= 0) return v;
     char val[32];
-    v = vk_meme_env("meme", val, sizeof val) &&
+    v = vk_meme_env("moarframes", val, sizeof val) &&
         (!strcmp(val, "true") || !strcmp(val, "1") || !strcmp(val, "on") || !strcmp(val, "yes"));
     int unset = -1;
     if (__atomic_compare_exchange_n(&s_on, &unset, v, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && v)
-        VK_LOG("meme=true: frame multiplier on (no vsync, blended frames between real ones, every present counted)\n");
+        VK_LOG("moarframes=true: frame multiplier on (no vsync, blended frames between real ones, every present counted)\n");
     return __atomic_load_n(&s_on, __ATOMIC_ACQUIRE);
 }
 #else
@@ -3879,7 +3882,7 @@ static int vk_eng_init(void* user, u32 width, u32 height)
     memset(&s_eng_bound, 0, sizeof s_eng_bound);
     if (!s_vk.device) return -1;
     if (rsx_present_thread_requested()) {
-        if (vk_meme_on()) VK_LOG("present thread: not with meme=true (its presenter owns the window)\n");
+        if (vk_meme_on()) VK_LOG("present thread: not with moarframes=true (its presenter owns the window)\n");
         else vk_pt_start();
     }
     return 0;
