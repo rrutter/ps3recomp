@@ -162,11 +162,11 @@ static void harness_guest_caller(uint32_t opd, uint64_t a0, uint64_t a1,
 { ppu_guest_call(opd, a0, a1, a2, a3, a4, a5, a6, a7); }
 
 #ifdef _WIN32
-/* RSX present backend (libs/video/rsx_d3d12_backend.c). Driven on the vblank
+/* RSX present backend (libs/video/rsx_vulkan_backend.c). Driven on the vblank
  * thread so the D3D12 device + window message pump live on one thread. */
-extern "C" int  rsx_d3d12_backend_init(uint32_t w, uint32_t h, const char* title);
-extern "C" void rsx_d3d12_backend_present(void);
-extern "C" int  rsx_d3d12_backend_pump_messages(void);
+extern "C" int  rsx_vulkan_backend_init(uint32_t w, uint32_t h, const char* title);
+extern "C" void rsx_vulkan_backend_present(void);
+extern "C" int  rsx_vulkan_backend_pump_messages(void);
 extern "C" void cellGcm_rsx_process_fifo(void);   /* cellGcmSys.c: drain get->put */
 extern "C" unsigned cellGcm_flip_request_count(void);
 extern "C" int cellGcm_take_flip_pending(void);
@@ -178,7 +178,7 @@ static DWORD WINAPI vblank_ticker(LPVOID)
      * 15.6ms timer tick, so the "fast" fence-drain cadence was fiction
      * and every guest fence wait cost a full tick (wave: ~15 fps). */
     timeBeginPeriod(1);
-    int rsx_ok = (rsx_d3d12_backend_init(1280, 720, "wave (ps3recomp)") == 0);
+    int rsx_ok = (rsx_vulkan_backend_init(1280, 720, "wave (ps3recomp)") == 0);
     fprintf(stderr, "[rsx] backend init %s\n", rsx_ok ? "OK -- window open" : "FAILED");
     unsigned last_flip = 0;
     /* Vblank beats at the true PS3 rate (59.94Hz NTSC), accumulated on QPC.
@@ -223,21 +223,21 @@ static DWORD WINAPI vblank_ticker(LPVOID)
             if ((long long)(now - next_tick) > (long long)(qpf_li.QuadPart)) { next_tick = now; break; }
         }
         if (rsx_ok) {
-            if (rsx_d3d12_backend_pump_messages() != 0) { rsx_ok = 0; }
+            if (rsx_vulkan_backend_pump_messages() != 0) { rsx_ok = 0; }
             cellGcm_rsx_process_fifo();      /* execute the game's GCM commands */
             /* Present once the drain has consumed the flipped frame: the
              * guest blocks in WaitFlip after flipping, so at get==put the
              * batch is exactly the completed frame. */
             {
                 if (cellGcm_take_flip_pending_synced()) {
-                    rsx_d3d12_backend_present();
+                    rsx_vulkan_backend_present();
                     last_flip = cellGcm_flip_request_count();
                 }
             }
             /* Boot fallback: before the first flip, present freely so the
              * window isn't stuck white. */
             unsigned fc = cellGcm_flip_request_count();
-            if (fc == 0) rsx_d3d12_backend_present();
+            if (fc == 0) rsx_vulkan_backend_present();
         }
     }
     return 0;

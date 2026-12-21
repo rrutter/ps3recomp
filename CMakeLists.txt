@@ -197,7 +197,7 @@ if(WIN32)
     )
     # MinGW ignores #pragma comment(lib): name what the sources pull in that way.
     if(MINGW)
-        target_link_libraries(ps3recomp_runtime PUBLIC winmm synchronization d3d12 dxgi d3dcompiler)
+        target_link_libraries(ps3recomp_runtime PUBLIC winmm synchronization)
     endif()
 else()
     # PS3RECOMP_NULL_HOST_IO: no SDL2 -- cellPad/cellAudio build without a host
