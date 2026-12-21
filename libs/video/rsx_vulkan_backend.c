@@ -92,6 +92,18 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* meme=true (hs-env.txt): the frame multiplier, PC builds only (Windows and
+ * the SDL path). Compiled out of the PS5 build (the display path) entirely. */
+#if !defined(PS3RECOMP_VK_DISPLAY) && !defined(__PROSPERO__)
+#define VK_MEME 1
+#include "vulkan/rsx_vk_meme_blend_comp.spv.h"
+#if !defined(_WIN32)
+#include <pthread.h>
+#include <sched.h>
+extern char** environ;
+#endif
+#endif
+
 /* ---------------------------------------------------------------------------
  * Run-time loaded entry points (Vulkan 1.0 core only)
  * -------------------------------------------------------------------------*/
@@ -2017,6 +2029,65 @@ static int vk_env_on(const char* name)
     return v && v[0] && v[0] != '0';
 }
 
+#ifdef VK_MEME
+/* The value of environment entry `name`, its name matched without case and
+ * both sides trimmed of blanks: hs-env.txt lines go into the environment as
+ * they are written ("meme=true", "MEME = on" and "Meme=1" all count).
+ * 1 = found. */
+static int vk_meme_lower(int c) { return (c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c; }
+static int vk_meme_env_entry(const char* e, const char* name, char* out, size_t cap)
+{
+    const char* eq = strchr(e, '=');
+    if (!eq || eq == e) return 0;                       /* none, or a "=C:=C:\" drive entry */
+    const char* k = e; const char* ke = eq;
+    while (k < ke && (*k == ' ' || *k == '\t')) k++;
+    while (ke > k && (ke[-1] == ' ' || ke[-1] == '\t')) ke--;
+    const size_t n = strlen(name);
+    if ((size_t)(ke - k) != n) return 0;
+    for (size_t i = 0; i < n; i++) if (vk_meme_lower((unsigned char)k[i]) != vk_meme_lower((unsigned char)name[i])) return 0;
+    const char* v = eq + 1;
+    while (*v == ' ' || *v == '\t') v++;
+    size_t m = strlen(v);
+    while (m && (v[m - 1] == ' ' || v[m - 1] == '\t' || v[m - 1] == '\r' || v[m - 1] == '\n')) m--;
+    if (m >= cap) m = cap - 1;
+    for (size_t i = 0; i < m; i++) out[i] = (char)vk_meme_lower((unsigned char)v[i]);
+    out[m] = 0;
+    return 1;
+}
+static int vk_meme_env(const char* name, char* out, size_t cap)
+{
+    int found = 0;
+#ifdef _WIN32
+    LPCH blk = GetEnvironmentStringsA();
+    if (!blk) return 0;
+    for (const char* p = blk; *p && !found; p += strlen(p) + 1) found = vk_meme_env_entry(p, name, out, cap);
+    FreeEnvironmentStringsA(blk);
+#else
+    for (char** p = environ; p && *p && !found; p++) found = vk_meme_env_entry(*p, name, out, cap);
+#endif
+    return found;
+}
+
+/* meme=true / 1 / on / yes: present far more often than the game draws (the
+ * real frames, and blends of the last two in between), as fast as the machine
+ * can, and count every present on the screen. Nothing else turns it on. */
+static int vk_meme_on(void)
+{
+    static volatile int s_on = -1;
+    int v = __atomic_load_n(&s_on, __ATOMIC_ACQUIRE);
+    if (v >= 0) return v;
+    char val[32];
+    v = vk_meme_env("meme", val, sizeof val) &&
+        (!strcmp(val, "true") || !strcmp(val, "1") || !strcmp(val, "on") || !strcmp(val, "yes"));
+    int unset = -1;
+    if (__atomic_compare_exchange_n(&s_on, &unset, v, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && v)
+        VK_LOG("meme=true: frame multiplier on (no vsync, blended frames between real ones, every present counted)\n");
+    return __atomic_load_n(&s_on, __ATOMIC_ACQUIRE);
+}
+#else
+#define vk_meme_on() 0
+#endif
+
 static void vk_window_drop(const char* why)
 {
     if (why) VK_LOG("window disabled, continuing headless: %s\n", why);
@@ -2384,7 +2455,7 @@ static int vk_create_swapchain(void)
     VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
     {
         const char* e = getenv("PS3RECOMP_VK_VSYNC");
-        if (e && *e == '0') {
+        if ((e && *e == '0') || vk_meme_on()) {   /* meme=true: never wait for the display */
             PFN_vkGetPhysicalDeviceSurfacePresentModesKHR f = (PFN_vkGetPhysicalDeviceSurfacePresentModesKHR)
                 pvkGetInstanceProcAddr(s_vk.instance, "vkGetPhysicalDeviceSurfacePresentModesKHR");
             VkPresentModeKHR modes[16]; u32 nm = 16;
@@ -2498,6 +2569,7 @@ static volatile int s_ovl_value = -1;
 
 void rsx_vulkan_backend_overlay_fps(int fps)
 {
+    if (vk_meme_on()) return;                  /* meme=true: the counter counts presents itself */
     if (fps > 999) fps = 999;
     __atomic_store_n(&s_ovl_value, fps, __ATOMIC_RELAXED);
 }
@@ -2506,6 +2578,8 @@ void rsx_vulkan_backend_overlay_fps(int fps)
 #define VK_OVL_CHARS  7                        /* "999 FPS" */
 #define VK_OVL_SCALE  8                        /* largest font scale: 4K */
 #define VK_OVL_W      (2 + VK_OVL_CHARS * 6 - 1 + 2)   /* font units */
+#define VK_OVL_MEME_MAX   9999999              /* meme=true: "9999999 FPS" */
+#define VK_OVL_W_MEME     (2 + 11 * 6 - 1 + 2)
 #define VK_OVL_H      (2 + 7 + 2)
 static struct {
     vk_buffer buf[VK_OVL_RING];
@@ -2537,7 +2611,8 @@ static int vk_overlay_build(int value, int scale)
             VK_LOG("fps counter: swapchain format %d not handled, counter off\n", (int)f);
             return -1;
         }
-        const VkDeviceSize size = (VkDeviceSize)VK_OVL_W * VK_OVL_SCALE * VK_OVL_H * VK_OVL_SCALE * 4u;
+        const VkDeviceSize size = (VkDeviceSize)(vk_meme_on() ? VK_OVL_W_MEME : VK_OVL_W) * VK_OVL_SCALE *
+                                  VK_OVL_H * VK_OVL_SCALE * 4u;
         for (u32 i = 0; i < VK_OVL_RING; i++)
             if (vk_create_host_buffer(&s_ovl.buf[i], size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT) != 0 ||
                 !s_ovl.buf[i].coherent) {
@@ -2679,12 +2754,540 @@ static void vk_record_window_blit(VkCommandBuffer cb, u32 idx)
                           0, 0, NULL, 0, NULL, 1, &b);
 }
 
+#ifdef VK_MEME
+/* ---------------------------------------------------------------------------
+ * meme=true: the frame multiplier
+ *
+ * Off (the default) none of this runs: vk_meme_on() is one cached load.
+ *
+ * On, the window belongs to a presenter thread of its own. Each real frame
+ * (vk_present_window on the presenting thread) is only copied into a small
+ * history of three images and handed over; the presenter shows, as fast as
+ * the swapchain takes them (no vsync), mixes of the previous real frame A
+ * and the newest one B at t = time since B arrived / the real-frame interval,
+ * so it lands on B just as the next real frame is due (B is held back by one
+ * frame; ghosting is the accepted price). A compute shader does the mix; a
+ * device without compute on the graphics queue gets B repeated instead.
+ * Presents are spaced at least interval / (cap + 1) apart: at most `cap`
+ * (MEME_CAP, default 64) generated frames per real frame, so it cannot
+ * starve the game. The on-screen counter (on by itself) counts every present;
+ * the log's [fps] line stays the game's real frames, and "[meme]" lines give
+ * presents a second and the generated frames per real frame.
+ *
+ * Hand-over: the presenting thread picks the history slot neither A nor B
+ * (under mu), submits its copy and waits for it, then publishes it as B.
+ * The presenter reads A/B and submits its frame under mu too, so every read
+ * of a slot is queued before the copy that next overwrites it.
+ * -------------------------------------------------------------------------*/
+#define VK_MEME_SLOTS 3
+#define VK_MEME_RING  3
+static struct {
+    int state;                          /* 0 untried, 1 running, -1 off */
+    vk_image hist[VK_MEME_SLOTS], out;
+    int blend;                          /* the compute mix is available */
+    VkShaderModule cs;
+    VkDescriptorSetLayout dsl;
+    VkDescriptorPool dpool;
+    VkDescriptorSet ds[VK_MEME_SLOTS * VK_MEME_SLOTS];
+    VkPipelineLayout layout;
+    VkPipeline pipe;
+    PFN_vkCmdDispatch dispatch;
+    VkCommandPool pool;
+    VkCommandBuffer cmd[VK_MEME_RING];
+    VkFence fence[VK_MEME_RING];
+    VkSemaphore acq[VK_MEME_RING];
+    int busy[VK_MEME_RING];
+    pthread_mutex_t mu;                 /* a, b, tb, interval, real */
+    int a, b;                           /* history slots: previous and newest real frame, -1 none */
+    double tb, interval;                /* B's arrival; smoothed real-frame interval (s) */
+    unsigned long long real;            /* real frames handed over */
+    int cap;
+    volatile int quit, dead;
+#ifdef _WIN32
+    HANDLE thread, timer;
+#else
+    pthread_t thread;
+    int thread_ok;
+#endif
+} s_meme = { .a = -1, .b = -1 };
+
+static void vk_meme_sleep(double s)
+{
+    if (s <= 0.0) return;
+#ifdef _WIN32
+    if (s_meme.timer) {
+        LARGE_INTEGER due;
+        due.QuadPart = -(LONGLONG)(s * 1e7);
+        if (due.QuadPart == 0) due.QuadPart = -1;
+        if (SetWaitableTimer(s_meme.timer, &due, 0, NULL, NULL, FALSE)) {
+            WaitForSingleObject(s_meme.timer, INFINITE);
+            return;
+        }
+    }
+    if (s > 0.0015) Sleep(1); else SwitchToThread();
+#else
+    struct timespec ts = { (time_t)s, (long)((s - (double)(time_t)s) * 1e9) };
+    nanosleep(&ts, NULL);
+#endif
+}
+
+/* Short waits spin (yielding): a timer wakes ~0.5 ms late on Windows, which
+ * alone held the presenter near 1500 a second. */
+static void vk_meme_wait_until(double t)
+{
+    for (;;) {
+        const double d = t - vk_now_seconds();
+        if (d <= 0.0) return;
+        if (d > 0.002) { vk_meme_sleep(d - 0.001); continue; }
+#ifdef _WIN32
+        SwitchToThread();
+#else
+        sched_yield();
+#endif
+    }
+}
+
+static int vk_meme_new_image(vk_image* im)
+{
+    return vk_create_image(im, VK_FORMAT_R8G8B8A8_UNORM, s_vk.width, s_vk.height,
+                           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                           VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+}
+
+/* The compute mix: pipeline and one descriptor set per (A, B) pair. 0 = made. */
+static int vk_meme_setup_blend(void)
+{
+    u32 nq = 0;
+    pvkGetPhysicalDeviceQueueFamilyProperties(s_vk.phys, &nq, NULL);
+    VkQueueFamilyProperties qp[16];
+    if (nq > 16) nq = 16;
+    pvkGetPhysicalDeviceQueueFamilyProperties(s_vk.phys, &nq, qp);
+    if (s_vk.queue_family >= nq || !(qp[s_vk.queue_family].queueFlags & VK_QUEUE_COMPUTE_BIT)) {
+        VK_LOG("meme: the graphics queue has no compute; generated frames repeat the newest real one\n");
+        return -1;
+    }
+    PFN_vkCreateComputePipelines create = (PFN_vkCreateComputePipelines)
+        pvkGetDeviceProcAddr(s_vk.device, "vkCreateComputePipelines");
+    s_meme.dispatch = (PFN_vkCmdDispatch)pvkGetDeviceProcAddr(s_vk.device, "vkCmdDispatch");
+    if (!create || !s_meme.dispatch) return -1;
+    if (vk_create_shader(rsx_vk_meme_blend_comp_spv, sizeof rsx_vk_meme_blend_comp_spv, &s_meme.cs)) return -1;
+    VkDescriptorSetLayoutBinding bind[3];
+    for (u32 i = 0; i < 3; i++)
+        bind[i] = (VkDescriptorSetLayoutBinding){ .binding = i, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                                  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT };
+    VkDescriptorSetLayoutCreateInfo lci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                            .bindingCount = 3, .pBindings = bind };
+    VK_CHECK(pvkCreateDescriptorSetLayout(s_vk.device, &lci, NULL, &s_meme.dsl), "vkCreateDescriptorSetLayout (meme)");
+    const u32 nsets = VK_MEME_SLOTS * VK_MEME_SLOTS;
+    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3 * nsets };
+    VkDescriptorPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                       .maxSets = nsets, .poolSizeCount = 1, .pPoolSizes = &ps };
+    VK_CHECK(pvkCreateDescriptorPool(s_vk.device, &pci, NULL, &s_meme.dpool), "vkCreateDescriptorPool (meme)");
+    VkDescriptorSetLayout layouts[VK_MEME_SLOTS * VK_MEME_SLOTS];
+    for (u32 i = 0; i < nsets; i++) layouts[i] = s_meme.dsl;
+    VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                        .descriptorPool = s_meme.dpool, .descriptorSetCount = nsets,
+                                        .pSetLayouts = layouts };
+    VK_CHECK(pvkAllocateDescriptorSets(s_vk.device, &dai, s_meme.ds), "vkAllocateDescriptorSets (meme)");
+    for (u32 a = 0; a < VK_MEME_SLOTS; a++)
+        for (u32 b = 0; b < VK_MEME_SLOTS; b++) {
+            VkDescriptorImageInfo ii[3] = {
+                { VK_NULL_HANDLE, s_meme.hist[a].view, VK_IMAGE_LAYOUT_GENERAL },
+                { VK_NULL_HANDLE, s_meme.hist[b].view, VK_IMAGE_LAYOUT_GENERAL },
+                { VK_NULL_HANDLE, s_meme.out.view, VK_IMAGE_LAYOUT_GENERAL },
+            };
+            VkWriteDescriptorSet w[3];
+            for (u32 i = 0; i < 3; i++)
+                w[i] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                               .dstSet = s_meme.ds[a * VK_MEME_SLOTS + b], .dstBinding = i,
+                                               .descriptorCount = 1,
+                                               .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                               .pImageInfo = &ii[i] };
+            pvkUpdateDescriptorSets(s_vk.device, 3, w, 0, NULL);
+        }
+    VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(float) };
+    VkPipelineLayoutCreateInfo plci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                                        .setLayoutCount = 1, .pSetLayouts = &s_meme.dsl,
+                                        .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr };
+    VK_CHECK(pvkCreatePipelineLayout(s_vk.device, &plci, NULL, &s_meme.layout), "vkCreatePipelineLayout (meme)");
+    VkComputePipelineCreateInfo cpi = {
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                   .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = s_meme.cs, .pName = "main" },
+        .layout = s_meme.layout,
+    };
+    VK_CHECK(create(s_vk.device, VK_NULL_HANDLE, 1, &cpi, NULL, &s_meme.pipe), "vkCreateComputePipelines (meme)");
+    return 0;
+}
+
+static void vk_meme_release(void)
+{
+    if (!s_vk.device) return;
+    for (u32 i = 0; i < VK_MEME_RING; i++) {
+        if (s_meme.fence[i]) pvkDestroyFence(s_vk.device, s_meme.fence[i], NULL);
+        if (s_meme.acq[i]) pvkDestroySemaphore(s_vk.device, s_meme.acq[i], NULL);
+        s_meme.fence[i] = VK_NULL_HANDLE; s_meme.acq[i] = VK_NULL_HANDLE; s_meme.busy[i] = 0;
+    }
+    if (s_meme.pool) pvkDestroyCommandPool(s_vk.device, s_meme.pool, NULL);
+    if (s_meme.pipe) pvkDestroyPipeline(s_vk.device, s_meme.pipe, NULL);
+    if (s_meme.layout) pvkDestroyPipelineLayout(s_vk.device, s_meme.layout, NULL);
+    if (s_meme.dpool) pvkDestroyDescriptorPool(s_vk.device, s_meme.dpool, NULL);
+    if (s_meme.dsl) pvkDestroyDescriptorSetLayout(s_vk.device, s_meme.dsl, NULL);
+    if (s_meme.cs) pvkDestroyShaderModule(s_vk.device, s_meme.cs, NULL);
+    s_meme.pool = VK_NULL_HANDLE; s_meme.pipe = VK_NULL_HANDLE; s_meme.layout = VK_NULL_HANDLE;
+    s_meme.dpool = VK_NULL_HANDLE; s_meme.dsl = VK_NULL_HANDLE; s_meme.cs = VK_NULL_HANDLE;
+    for (u32 i = 0; i < VK_MEME_SLOTS; i++) vk_destroy_image(&s_meme.hist[i]);
+    vk_destroy_image(&s_meme.out);
+#ifdef _WIN32
+    if (s_meme.timer) CloseHandle(s_meme.timer);
+    s_meme.timer = NULL;
+#endif
+}
+
+/* The swapchain went out of date or the window changed size: the presenter
+ * owns the swapchain while meme is on, so it makes the new one. */
+static void vk_meme_swapchain_lost(void)
+{
+    if (vk_window_hidden()) { s_vk_resized = 1; return; }
+    vk_device_idle();
+    for (u32 i = 0; i < VK_MEME_RING; i++) s_meme.busy[i] = 0;   /* idle: every fence has signalled */
+    const int r = vk_create_swapchain();
+    s_vk_resized = r > 0;
+    if (r < 0) { VK_LOG("meme: the swapchain could not be recreated; presenter stops\n"); s_meme.dead = 1; }
+}
+
+/* Swapchain image `idx`: `src` (the mix, or a real frame) letterboxed into it,
+ * the counter over it, left in PRESENT_SRC. */
+static void vk_meme_record_blit(VkCommandBuffer cb, u32 idx, VkImage src)
+{
+    VkImageMemoryBarrier b = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = 0, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = s_vk.sc_images[idx], .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+    };
+    pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          0, 0, NULL, 0, NULL, 1, &b);
+    const vk_rect fit = vk_window_fit();
+    if (fit.w != s_vk.sc_extent.width || fit.h != s_vk.sc_extent.height) {
+        static const VkClearColorValue black = { { 0.0f, 0.0f, 0.0f, 1.0f } };
+        pvkCmdClearColorImage(cb, s_vk.sc_images[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1,
+                              &b.subresourceRange);
+    }
+    VkImageBlit blit = {
+        .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .srcOffsets = { { 0, 0, 0 }, { (int32_t)s_vk.width, (int32_t)s_vk.height, 1 } },
+        .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .dstOffsets = { { (int32_t)fit.x, (int32_t)fit.y, 0 },
+                        { (int32_t)(fit.x + fit.w), (int32_t)(fit.y + fit.h), 1 } },
+    };
+    pvkCmdBlitImage(cb, src, VK_IMAGE_LAYOUT_GENERAL, s_vk.sc_images[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    1, &blit, VK_FILTER_LINEAR);
+    vk_overlay_record(cb, idx, fit.x, fit.y, fit.h);
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.dstAccessMask = 0;
+    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                          0, 0, NULL, 0, NULL, 1, &b);
+}
+
+/* The presenter thread. */
+static void vk_meme_loop(void)
+{
+    const VkMemoryBarrier mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                         VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT };
+    const VkPipelineStageFlags xfer_cs = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    u32 ring = 0;
+    double last = 0.0, sec0 = vk_now_seconds();
+    unsigned long long seen_real = 0, real0 = 0;
+    /* per second: presents, generated presents, generated per real frame */
+    unsigned long long presents = 0, since = 0, gen_sum = 0, gen_n = 0, gen_max = 0;
+    unsigned long long all_presents = 0, all_real = 0;
+    double best = 0.0, sum_fps = 0.0; unsigned long long seconds = 0;
+    while (!s_meme.quit) {
+        if (s_meme.dead || !s_vk.windowed || !s_vk.swapchain || vk_window_hidden()) { vk_meme_sleep(0.005); continue; }
+        if (s_vk_resized) { vk_meme_swapchain_lost(); continue; }
+
+        pthread_mutex_lock(&s_meme.mu);
+        const int have = s_meme.b >= 0;
+        const double interval = s_meme.interval;
+        pthread_mutex_unlock(&s_meme.mu);
+        if (!have) { vk_meme_sleep(0.001); continue; }
+        vk_meme_wait_until(last + interval / (double)(s_meme.cap + 1));
+
+        const u32 slot = ring;
+        ring = (ring + 1u) % VK_MEME_RING;
+        if (s_meme.busy[slot]) {
+            pvkWaitForFences(s_vk.device, 1, &s_meme.fence[slot], VK_TRUE, UINT64_MAX);
+            s_meme.busy[slot] = 0;
+        }
+        u32 idx = 0;
+        VkResult r = pvkAcquireNextImageKHR(s_vk.device, s_vk.swapchain, 100000000ull, s_meme.acq[slot],
+                                            VK_NULL_HANDLE, &idx);
+        if (r == VK_ERROR_OUT_OF_DATE_KHR) { vk_meme_swapchain_lost(); continue; }
+        if (r == VK_TIMEOUT || r == VK_NOT_READY) continue;
+        if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
+            VK_LOG("meme: vkAcquireNextImageKHR failed (VkResult %d)\n", (int)r);
+            vk_meme_sleep(0.01);
+            continue;
+        }
+
+        VkCommandBuffer cb = s_meme.cmd[slot];
+        pthread_mutex_lock(&s_meme.mu);
+        const int a = s_meme.a, bb = s_meme.b;
+        const unsigned long long real = s_meme.real;
+        double t = s_meme.interval > 0.0 ? (vk_now_seconds() - s_meme.tb) / s_meme.interval : 1.0;
+        if (t < 0.0) t = 0.0;
+        if (t > 1.0) t = 1.0;
+        const int mix = s_meme.blend && a >= 0 && t < 1.0;
+        int ok = pvkResetCommandBuffer(cb, 0) == VK_SUCCESS;
+        if (ok) {
+            VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+            ok = pvkBeginCommandBuffer(cb, &bi) == VK_SUCCESS;
+        }
+        if (ok) {
+            /* after the copies into the history and the last mix / blit (earlier submissions) */
+            pvkCmdPipelineBarrier(cb, xfer_cs, xfer_cs, 0, 1, &mb, 0, NULL, 0, NULL);
+            if (mix) {
+                const float tf = (float)t;
+                pvkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s_meme.pipe);
+                pvkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s_meme.layout, 0, 1,
+                                         &s_meme.ds[a * VK_MEME_SLOTS + bb], 0, NULL);
+                pvkCmdPushConstants(cb, s_meme.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof tf, &tf);
+                s_meme.dispatch(cb, (s_vk.width + 7u) / 8u, (s_vk.height + 7u) / 8u, 1);
+                VkMemoryBarrier m2 = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                       .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                                       .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT };
+                pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                      0, 1, &m2, 0, NULL, 0, NULL);
+            }
+            vk_meme_record_blit(cb, idx, mix ? s_meme.out.img : s_meme.hist[bb].img);
+            ok = pvkEndCommandBuffer(cb) == VK_SUCCESS;
+        }
+        if (ok) {
+            VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            VkSubmitInfo si = {
+                .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                .waitSemaphoreCount = 1, .pWaitSemaphores = &s_meme.acq[slot], .pWaitDstStageMask = &wait_stage,
+                .commandBufferCount = 1, .pCommandBuffers = &cb,
+                .signalSemaphoreCount = 1, .pSignalSemaphores = &s_vk.sc_done[idx],
+            };
+            pvkResetFences(s_vk.device, 1, &s_meme.fence[slot]);
+            ok = vk_queue_submit(&si, s_meme.fence[slot]) == VK_SUCCESS;
+            if (ok) s_meme.busy[slot] = 1;
+        }
+        pthread_mutex_unlock(&s_meme.mu);
+        if (!ok) {
+            /* the acquire signalled a semaphore nothing waits on: start over with fresh ones */
+            VK_LOG("meme: recording or submitting a present failed\n");
+            vk_device_idle();
+            VkSemaphoreCreateInfo semi = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+            pvkDestroySemaphore(s_vk.device, s_meme.acq[slot], NULL);
+            if (pvkCreateSemaphore(s_vk.device, &semi, NULL, &s_meme.acq[slot]) != VK_SUCCESS) s_meme.dead = 1;
+            for (u32 i = 0; i < VK_MEME_RING; i++) s_meme.busy[i] = 0;
+            vk_meme_sleep(0.01);
+            continue;
+        }
+        VkPresentInfoKHR pi = {
+            .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+            .waitSemaphoreCount = 1, .pWaitSemaphores = &s_vk.sc_done[idx],
+            .swapchainCount = 1, .pSwapchains = &s_vk.swapchain, .pImageIndices = &idx,
+        };
+        r = vk_queue_present(&pi);
+        last = vk_now_seconds();
+        if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) vk_meme_swapchain_lost();
+        else if (r != VK_SUCCESS) VK_LOG("meme: vkQueuePresentKHR failed (VkResult %d)\n", (int)r);
+
+        /* counting: the presents between two real frames' arrivals are that
+         * real frame's one and its generated ones (N = presents - 1) */
+        presents++; all_presents++;
+        if (real != seen_real) {
+            if (seen_real && since) {
+                const unsigned long long n = since - 1;
+                gen_sum += n; gen_n++;
+                if (n > gen_max) gen_max = n;
+            }
+            seen_real = real; since = 0;
+        }
+        since++;
+        const double dt = last - sec0;
+        if (dt >= 1.0) {
+            const double fps = (double)presents / dt;
+            const double rfps = (double)(real - real0) / dt;
+            const unsigned long long gen = presents > real - real0 ? presents - (real - real0) : 0;
+            const int shown = fps > (double)VK_OVL_MEME_MAX ? VK_OVL_MEME_MAX : (int)(fps + 0.5);
+            __atomic_store_n(&s_ovl_value, shown, __ATOMIC_RELAXED);
+            fprintf(stderr, "[meme] presented %.0f fps (real %.1f + generated %.0f) | generated per real frame: "
+                    "avg %.1f, max %llu, cap %d | %s\n", fps, rfps, (double)gen / dt,
+                    gen_n ? (double)gen_sum / (double)gen_n : 0.0, gen_max, s_meme.cap,
+                    s_meme.blend ? "blended" : "repeats");
+            if (fps > best) best = fps;
+            sum_fps += fps; seconds++;
+            all_real += real - real0;
+            sec0 = last; presents = 0; gen_sum = gen_n = gen_max = 0; real0 = real;
+        }
+    }
+    if (seconds)
+        fprintf(stderr, "[meme] stopped: %llu presents for %llu real frames, presented fps avg %.0f, best second %.0f\n",
+                all_presents, all_real, sum_fps / (double)seconds, best);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI vk_meme_thread(LPVOID p) { (void)p; vk_meme_loop(); return 0; }
+#else
+static void* vk_meme_thread(void* p) { (void)p; vk_meme_loop(); return NULL; }
+#endif
+
+/* First real frame, on the presenting thread: images, the mix, the ring and
+ * the presenter thread. 0 = running. */
+static int vk_meme_setup(void)
+{
+    if (!s_vk.device || !s_vk.width || !s_vk.height) return -1;
+    for (u32 i = 0; i < VK_MEME_SLOTS; i++) if (vk_meme_new_image(&s_meme.hist[i])) return -1;
+    if (vk_meme_new_image(&s_meme.out)) return -1;
+    VkCommandPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                    .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+                                    .queueFamilyIndex = s_vk.queue_family };
+    VK_CHECK(pvkCreateCommandPool(s_vk.device, &pci, NULL, &s_meme.pool), "vkCreateCommandPool (meme)");
+    VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                        .commandPool = s_meme.pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                        .commandBufferCount = VK_MEME_RING };
+    VK_CHECK(pvkAllocateCommandBuffers(s_vk.device, &cai, s_meme.cmd), "vkAllocateCommandBuffers (meme)");
+    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    VkSemaphoreCreateInfo semi = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+    for (u32 i = 0; i < VK_MEME_RING; i++) {
+        VK_CHECK(pvkCreateFence(s_vk.device, &fci, NULL, &s_meme.fence[i]), "vkCreateFence (meme)");
+        VK_CHECK(pvkCreateSemaphore(s_vk.device, &semi, NULL, &s_meme.acq[i]), "vkCreateSemaphore (meme)");
+    }
+    /* every image UNDEFINED -> GENERAL, black */
+    VkCommandBuffer cb = s_meme.cmd[0];
+    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+    VK_CHECK(pvkBeginCommandBuffer(cb, &bi), "vkBeginCommandBuffer (meme)");
+    static const VkClearColorValue black = { { 0.0f, 0.0f, 0.0f, 1.0f } };
+    const VkImageSubresourceRange cr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    for (u32 i = 0; i <= VK_MEME_SLOTS; i++) {
+        const VkImage im = i < VK_MEME_SLOTS ? s_meme.hist[i].img : s_meme.out.img;
+        vk_barrier_image_on(cb, im, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
+        pvkCmdClearColorImage(cb, im, VK_IMAGE_LAYOUT_GENERAL, &black, 1, &cr);
+    }
+    VK_CHECK(pvkEndCommandBuffer(cb), "vkEndCommandBuffer (meme)");
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
+    VK_CHECK(vk_queue_submit(&si, s_meme.fence[0]), "vkQueueSubmit (meme setup)");
+    pvkWaitForFences(s_vk.device, 1, &s_meme.fence[0], VK_TRUE, UINT64_MAX);
+    pvkResetFences(s_vk.device, 1, &s_meme.fence[0]);
+
+    s_meme.blend = vk_meme_setup_blend() == 0;
+    s_meme.cap = 64;
+    {
+        char v[32];
+        if (vk_meme_env("MEME_CAP", v, sizeof v)) { const int c = atoi(v); if (c >= 1 && c <= 1000) s_meme.cap = c; }
+    }
+    s_meme.interval = 1.0 / 60.0;
+    pthread_mutex_init(&s_meme.mu, NULL);
+    s_meme.quit = 0;
+#ifdef _WIN32
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+    s_meme.timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    s_meme.thread = CreateThread(NULL, 0, vk_meme_thread, NULL, 0, NULL);
+    if (!s_meme.thread) { VK_LOG("meme: the presenter thread could not start\n"); return -1; }
+#else
+    if (pthread_create(&s_meme.thread, NULL, vk_meme_thread, NULL) != 0) {
+        VK_LOG("meme: the presenter thread could not start\n"); return -1;
+    }
+    s_meme.thread_ok = 1;
+#endif
+    VK_LOG("meme: presenter on (%ux%u history, %s, cap %d generated per real frame)\n", s_vk.width, s_vk.height,
+           s_meme.blend ? "compute blend" : "repeats", s_meme.cap);
+    return 0;
+}
+
+/* Shutdown (or a failed setup): stop the presenter, free its objects. */
+static void vk_meme_stop(void)
+{
+    if (s_meme.state == 0) return;
+    s_meme.quit = 1;
+#ifdef _WIN32
+    if (s_meme.thread) { WaitForSingleObject(s_meme.thread, INFINITE); CloseHandle(s_meme.thread); s_meme.thread = NULL; }
+#else
+    if (s_meme.thread_ok) { pthread_join(s_meme.thread, NULL); s_meme.thread_ok = 0; }
+#endif
+    vk_device_idle();
+    vk_meme_release();
+    s_meme.state = -1;
+}
+
+/* The presenting thread, present_mu held, the frame finished in s_vk.color:
+ * copy it into the history and hand it to the presenter. 0 = meme is off or
+ * failed: present the ordinary way. */
+static int vk_meme_take_frame(void)
+{
+    if (s_meme.state == 0) {
+        s_meme.state = 1;
+        if (vk_meme_setup() != 0) {
+            VK_LOG("meme: setup failed, presenting the ordinary way\n");
+            vk_meme_stop();
+        }
+    }
+    if (s_meme.state != 1 || s_meme.dead) return 0;
+    pthread_mutex_lock(&s_meme.mu);
+    int x = 0;
+    while (x == s_meme.a || x == s_meme.b) x++;
+    pthread_mutex_unlock(&s_meme.mu);
+
+    VkCommandBuffer cb = s_vk.present_cmd;   /* free: its read-back copy was waited for */
+    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+    if (pvkResetCommandBuffer(cb, 0) != VK_SUCCESS || pvkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) return 1;
+    vk_cmd_after_everything(cb);   /* after the frame's writes and every earlier read of slot x */
+    VkImageCopy region = {
+        .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .extent = { s_vk.width, s_vk.height, 1 },
+    };
+    pvkCmdCopyImage(cb, s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL, s_meme.hist[x].img, VK_IMAGE_LAYOUT_GENERAL,
+                    1, &region);
+    if (pvkEndCommandBuffer(cb) != VK_SUCCESS) return 1;
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
+    pvkResetFences(s_vk.device, 1, &s_vk.window_fence);
+    if (vk_queue_submit(&si, s_vk.window_fence) != VK_SUCCESS) { VK_LOG("meme: history copy failed\n"); return 1; }
+    pvkWaitForFences(s_vk.device, 1, &s_vk.window_fence, VK_TRUE, UINT64_MAX);
+
+    const double now = vk_now_seconds();
+    pthread_mutex_lock(&s_meme.mu);
+    if (s_meme.b >= 0) {
+        double dt = now - s_meme.tb;
+        if (dt < 0.001) dt = 0.001;
+        if (dt > 0.25) dt = 0.25;   /* a load screen's pause is not the pace */
+        s_meme.interval = s_meme.real > 1 ? 0.75 * s_meme.interval + 0.25 * dt : dt;
+    }
+    s_meme.a = s_meme.b;
+    s_meme.b = x;
+    s_meme.tb = now;
+    s_meme.real++;
+    pthread_mutex_unlock(&s_meme.mu);
+    return 1;
+}
+#endif /* VK_MEME */
+
 /* Blit the offscreen target into the next swapchain image and present it. */
 static void vk_present_window(void)
 {
     /* the first presents, every 600th, and each kind of early return, logged
      * (a new display path: the PS5's) */
     static long s_calls, s_skip_nowin, s_skip_hidden;
+#ifdef VK_MEME
+    /* meme=true: the presenter thread shows it (above) */
+    if (vk_meme_on() && vk_meme_take_frame()) return;
+#endif
     s_calls++;
     if (!s_vk.windowed || !s_vk.swapchain) {
         if (s_skip_nowin++ == 0)
@@ -2847,7 +3450,7 @@ static void vk_dump_ppm(const unsigned char* rgba)
 static int vk_present_direct_wanted(void)
 {
     static int enabled = -1;
-    if (enabled < 0) enabled = vk_env_on("PS3RECOMP_VK_DIRECT_PRESENT");
+    if (enabled < 0) enabled = vk_env_on("PS3RECOMP_VK_DIRECT_PRESENT") && !vk_meme_on();   /* meme: its presenter owns the window */
     vk_shot_test_tick();
     if (!enabled || !s_vk.eng_active) return 0;
     if (vk_shot_asked()) return 0;   /* a picture was asked for: this present reads the frame back */
@@ -3275,7 +3878,10 @@ static int vk_eng_init(void* user, u32 width, u32 height)
     memset(s_eobj, 0, sizeof s_eobj);
     memset(&s_eng_bound, 0, sizeof s_eng_bound);
     if (!s_vk.device) return -1;
-    if (rsx_present_thread_requested()) vk_pt_start();
+    if (rsx_present_thread_requested()) {
+        if (vk_meme_on()) VK_LOG("present thread: not with meme=true (its presenter owns the window)\n");
+        else vk_pt_start();
+    }
     return 0;
 }
 
@@ -6224,6 +6830,9 @@ static double vk_hold_now(void)
 void rsx_vulkan_backend_shutdown(void)
 {
     rsx_vulkan_backend_present_finish();   /* a host that began one and quit */
+#ifdef VK_MEME
+    vk_meme_stop();                        /* meme=true: the presenter first, it uses the window */
+#endif
     if (s_vk.fps_on) {
         pthread_mutex_lock(&s_vk.present_mu);
         vk_fps_report(1);

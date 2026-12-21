@@ -1,0 +1,16 @@
+#version 450
+// meme=true (PC only): one generated frame, mix(previous real frame, newest
+// real frame, t). Both inputs and the output are RGBA8 storage images in
+// GENERAL layout; the result is then blitted to the swapchain like any frame.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba8) uniform readonly image2D u_prev;
+layout(binding = 1, rgba8) uniform readonly image2D u_next;
+layout(binding = 2, rgba8) uniform writeonly image2D u_out;
+layout(push_constant) uniform PC { float t; } pc;
+void main()
+{
+    ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 s = imageSize(u_out);
+    if (c.x >= s.x || c.y >= s.y) return;
+    imageStore(u_out, c, mix(imageLoad(u_prev, c), imageLoad(u_next, c), pc.t));
+}
