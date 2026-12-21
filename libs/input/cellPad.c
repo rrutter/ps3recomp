@@ -1662,6 +1662,60 @@ skip_inject: ;
 
     /* Sensor data (only meaningful if SENSOR_ON) */
     if (setting & CELL_PAD_SETTING_SENSOR_ON) {
+        /* Left stick as tilt, for a pad with no motion sensor (Xbox pads,
+         * SDL2 pads, keyboard). Heavenly Sword steers Kai's arrows and the
+         * cannonballs (aftertouch) by tilt alone, so without a gyro they could
+         * not be steered at all. The stick's position is the pad's tilt: right
+         * = tipped right, up = nose up, centred = level (the same 512/399/512
+         * at-rest words as before). The left stick, not the right: while Kai
+         * aims she stands still, but the right stick zooms her aim and, outside
+         * aiming, makes her evade (Russ, PS5, 12-20). The stick itself still
+         * goes to the game unchanged; the game ignores tilt outside aftertouch.
+         * Words as the real DS3 reads them (12-09 logger: ~113 counts per g,
+         * full left ax 396, nose up az ~592-619): gravity components of the
+         * tilted pad, ax = 512 + 113 sin(roll), az = 512 + 113 sin(pitch),
+         * ay = 512 - 113 cos. PAD_STICK_TILT=0: off (fixed level words);
+         * =2: also on a pad WITH motion (stick replaces the gyro, for testing
+         * on a DualSense). PAD_STICK_TILT_STICK=right: the right stick instead.
+         * PAD_STICK_TILT_INVERT=1: stick up = nose down.
+         * PAD_STICK_TILT_DEG=<1..90>: tilt at full stick (default 60). */
+        static int st_mode = -1, st_inv, st_right; static float st_max;
+        if (st_mode < 0) {
+            /* st_mode is set last: another polling thread that sees it set
+             * must also see st_inv / st_right / st_max. */
+            const char* e = getenv("PAD_STICK_TILT");
+            const int mode = !e || !*e ? 1 : (*e == '0' ? 0 : *e == '2' ? 2 : 1);
+            const char* iv = getenv("PAD_STICK_TILT_INVERT"); st_inv = iv && *iv == '1';
+            const char* sk = getenv("PAD_STICK_TILT_STICK"); st_right = sk && (*sk == 'r' || *sk == 'R');
+            const char* dg = getenv("PAD_STICK_TILT_DEG");
+            float deg = dg && *dg ? (float)atof(dg) : 60.0f;
+            if (!(deg >= 1.0f)) deg = 1.0f;
+            if (deg > 90.0f) deg = 90.0f;
+            st_max = deg * 3.14159265f / 180.0f;
+            printf("[cellPad] %s stick as tilt: %s (full stick %.0f deg%s)\n",
+                   st_right ? "right" : "left",
+                   mode == 0 ? "off" : mode == 2 ? "on, gyro replaced" : "on for pads without motion",
+                   deg, st_inv ? ", up = nose down" : "");
+            fflush(stdout);
+            st_mode = mode;
+        }
+        if (st_mode == 2 || (st_mode == 1 && !hs->has_motion)) {
+            const u8 stx = st_right ? hs->analog_rx : hs->analog_lx;
+            const u8 sty = st_right ? hs->analog_ry : hs->analog_ly;
+            float sx = ((float)stx - 128.0f) / 127.0f;
+            float sy = (128.0f - (float)sty) / 127.0f;   /* up = + */
+            if (st_inv) sy = -sy;
+            if (sx > 1.0f) sx = 1.0f; else if (sx < -1.0f) sx = -1.0f;
+            if (sy > 1.0f) sy = 1.0f; else if (sy < -1.0f) sy = -1.0f;
+            const float r = sqrtf(sx * sx + sy * sy);
+            if (r > 1.0f) { sx /= r; sy /= r; }       /* round gate: corners = full */
+            const float gx = sinf(sx * st_max), gz = sinf(sy * st_max);
+            float gy2 = 1.0f - gx * gx - gz * gz; if (gy2 < 0.0f) gy2 = 0.0f;
+            data->button[CELL_PAD_BTN_OFFSET_SENSOR_X] = (u16)(512.0f + 113.0f * gx + 0.5f);
+            data->button[CELL_PAD_BTN_OFFSET_SENSOR_Y] = (u16)(512.0f - 113.0f * sqrtf(gy2) + 0.5f);
+            data->button[CELL_PAD_BTN_OFFSET_SENSOR_Z] = (u16)(512.0f + 113.0f * gz + 0.5f);
+            data->button[CELL_PAD_BTN_OFFSET_SENSOR_G] = 512;
+        } else
         if (hs->has_motion) {   /* a DualSense / DS4 (pad_poll_dualsense) */
             data->button[CELL_PAD_BTN_OFFSET_SENSOR_X] = hs->sensor[0];
             data->button[CELL_PAD_BTN_OFFSET_SENSOR_Y] = hs->sensor[1];
