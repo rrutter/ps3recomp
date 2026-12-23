@@ -92,6 +92,9 @@ void ps3_thread_place(const char* name)
     const KAFFINITY prev = SetThreadAffinityMask(GetCurrentThread(), m);
     if (s_log) fprintf(stderr, "[pin] %-24s -> %llX%s\n", name, (unsigned long long)m, prev ? "" : " (FAILED)");
 }
+/* PS3_SAMPLE_MODULES is the POSIX sampler's; on Windows the port's own profiler samples */
+int ps3_prof_tags;
+void ps3_prof_tag_set(volatile unsigned int* tag) { (void)tag; }
 #else
 /* POSIX: no placement, but a portable sampling profiler (the Windows one,
  * port/ext/hs_prof.cpp, suspends threads; the PS5 build needed its own).
@@ -104,7 +107,16 @@ void ps3_thread_place(const char* name)
  *     [prof] thread <slot> '<name>' samples <n>
  *     [prof] pc <slot> <hex address> <count>
  * with "[prof] anchor <hex address of ps3_thread_place>" to undo the load
- * slide: HS-clean scripts/ps5/prof_resolve.py maps them to function names
+ * slide. Three settings add to that, all off by default (new line tags; the lines above stay as they are):
+ *   PS3_SAMPLE_MAXPC=<n>    [prof] pc lines per thread (default 6000, the busiest first)
+ *   PS3_SAMPLE_STACKPC=1    the thread with guest stacks: which stacks each host pc was seen under,
+ *                             [gspc] <hex address> <stack>:<count> ...
+ *                           <stack> = the number of the [gstk] stack line it means, the first one is 0
+ *   PS3_SAMPLE_MODULES=1    job runners (workers, helper threads, a waiting thread that helps): the job module running,
+ *                             [prmod] <slot> <module's first word, hex> <samples>
+ *                             [prmpc] <slot> <hex address> <module>:<count> ...
+ *                           module 0 = not in a job, 1 = copying a job's data in
+ * HS-clean scripts/ps5/prof_resolve.py maps them to function names
  * with the linked binary's symbol table. SA_RESTART; a sampled thread's
  * nanosleep can return early, so sleeps shorten a little while it runs. */
 #ifndef _GNU_SOURCE
@@ -124,11 +136,37 @@ void ps3_thread_place(const char* name)
 #include "../memory/vm.h"
 
 #define PS_MAXT 48
-#define PS_MAXS 40000   /* a 30 s window at ~1 kHz, with room (Russ's jar trap) */
+/* samples kept per thread: PS3_SAMPLE_BUF, default 40000 = a 30 s window at ~1 kHz, with room (Russ's jar trap) */
+static uint32_t s_ps_maxs = 40000;
+#define PS_MAXS s_ps_maxs
 #define PS_W 4          /* pc + the first three in-binary stack words */
 static struct { pthread_t t; char name[32]; uint64_t* s; volatile uint32_t n; volatile int ready; uint64_t top; } s_pt[PS_MAXT];
 static volatile int s_npt;
+/* A sampled thread that ends is taken out (ready 2: its samples are still reported, it gets no more signals). The PS5
+ * gives an ended thread's id to a new thread, which then got two signals a round: the five "spu job" threads in PS5
+ * logs 10 to 15 filled their buffers 6 s early at twice the weight. Under the lock an id is never used after its end. */
+static pthread_mutex_t s_ps_end_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_key_t s_ps_end_key; static int s_ps_end_ok;
+static void ps_thread_end(void* v)
+{
+    const int k = (int)(intptr_t)v - 1;
+    pthread_mutex_lock(&s_ps_end_lock);
+    if (k >= 0 && k < PS_MAXT) __atomic_store_n(&s_pt[k].ready, 2, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&s_ps_end_lock);
+}
 static __thread int t_ps_slot = -1;
+static uint32_t s_ps_maxpc = 6000;
+/* PS3_SAMPLE_MODULES: a runner gives the address of its own "module now" word once; its handler reads it */
+int ps3_prof_tags;
+static volatile unsigned int* volatile s_tag[PS_MAXT];
+static uint32_t* s_tagv[PS_MAXT];        /* per sample, same index as s_pt[slot].s */
+void ps3_prof_tag_set(volatile unsigned int* tag)
+{
+    const int k = t_ps_slot;
+    if (!ps3_prof_tags || k < 0 || s_tag[k]) return;
+    if (!(s_tagv[k] = (uint32_t*)calloc(PS_MAXS, sizeof(uint32_t)))) return;
+    __atomic_store_n(&s_tag[k], tag, __ATOMIC_RELEASE);
+}
 static int s_ps_on, s_ps_start = 70, s_ps_secs = 20;
 static pthread_once_t s_ps_once = PTHREAD_ONCE_INIT;
 void ps3_thread_place(const char* name);   /* below; its address is the anchor */
@@ -145,12 +183,15 @@ void ps3_thread_place(const char* name);   /* below; its address is the anchor *
 #define PS_GW 24
 static void* volatile s_gs_ctx;
 static volatile int s_gs_slot = -1;
+static uint64_t* s_gsp;  /* PS3_SAMPLE_STACKPC: the host pc of each of those samples */
+static int s_ps_stackpc;
 static uint32_t* s_gs;   /* PS_GW words per sample of that thread, same index as s_pt[slot].s */
 void ps3_prof_gstack_set(void* ctx)
 {
     if (s_gs_slot >= 0 || t_ps_slot < 0 || !ctx) return;
     uint32_t* b = (uint32_t*)calloc((size_t)PS_MAXS * PS_GW, sizeof(uint32_t));
     if (!b) return;
+    if (s_ps_stackpc) s_gsp = (uint64_t*)calloc((size_t)PS_MAXS, sizeof(uint64_t));
     s_gs = b; s_gs_ctx = ctx;
     __atomic_store_n(&s_gs_slot, t_ps_slot, __ATOMIC_RELEASE);
 }
@@ -224,7 +265,9 @@ static void ps_on_signal(int sig, siginfo_t* si, void* uc)
      * into our binary -- the stack top is always mapped */
     uint64_t* rec = s_pt[k].s + (size_t)PS_W * n;
     rec[0] = pc; rec[1] = rec[2] = rec[3] = 0;
+    if (s_tag[k]) s_tagv[k][n] = *s_tag[k];
     if (k == s_gs_slot && s_gs) {
+        if (s_gsp) s_gsp[n] = pc;
         uint32_t* g = s_gs + (size_t)PS_GW * n;
         memset(g, 0, PS_GW * sizeof(uint32_t));
         ps_gstack(g);
@@ -266,14 +309,85 @@ static int ps_cmp_hit(const void* a, const void* b)
     const uint32_t x = ((const ps_hit*)a)->n, y = ((const ps_hit*)b)->n;
     return x < y ? 1 : x > y ? -1 : 0;
 }
+/* (address, value) pairs of one thread's samples: "<tag> [slot] <address> <value>:<count> ..." a line per address */
+typedef struct { uint64_t pc; uint32_t v; } ps_pv;
+static int ps_cmp_pv(const void* a, const void* b)
+{
+    const ps_pv* x = (const ps_pv*)a; const ps_pv* y = (const ps_pv*)b;
+    return x->pc != y->pc ? (x->pc < y->pc ? -1 : 1) : x->v != y->v ? (x->v < y->v ? -1 : 1) : 0;
+}
+static void ps_print_pv(ps_pv* p, uint32_t n, const char* tag, int slot, int hex)
+{
+    qsort(p, n, sizeof *p, ps_cmp_pv);
+    const size_t cap = (size_t)n * 56 + 64;      /* at worst a line of its own per sample */
+    char* out = (char*)malloc(cap);
+    if (!out) return;
+    size_t len = 0;
+    for (uint32_t i = 0; i < n; ) {
+        len += (size_t)(slot >= 0 ? snprintf(out + len, cap - len, "%s %d %llx", tag, slot, (unsigned long long)p[i].pc)
+                                  : snprintf(out + len, cap - len, "%s %llx", tag, (unsigned long long)p[i].pc));
+        const uint64_t pc = p[i].pc;
+        while (i < n && p[i].pc == pc) {
+            uint32_t j = i;
+            while (j < n && p[j].pc == pc && p[j].v == p[i].v) j++;
+            len += (size_t)snprintf(out + len, cap - len, hex ? " %x:%u" : " %u:%u", p[i].v, j - i);
+            i = j;
+        }
+        len += (size_t)snprintf(out + len, cap - len, "\n");
+    }
+    fwrite(out, 1, len, stderr);
+    free(out);
+}
+static void ps_report_tags(int k, uint32_t n)      /* before the thread's samples are sorted */
+{
+    ps_pv* p = (ps_pv*)malloc(sizeof(ps_pv) * (n ? n : 1));
+    if (!p) return;
+    uint32_t mod[33], cnt[33], m = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        p[i].pc = s_pt[k].s[(size_t)PS_W * i]; p[i].v = s_tagv[k][i];
+        uint32_t q = 0;
+        while (q < m && mod[q] != p[i].v) q++;
+        if (q == m) { if (m < 33) { mod[m] = p[i].v; cnt[m++] = 0; } else q = 32; }
+        cnt[q]++;
+    }
+    for (uint32_t q = 0; q < m; q++) fprintf(stderr, "[prmod] %d %x %u\n", k, mod[q], cnt[q]);
+    ps_print_pv(p, n, "[prmpc]", k, 1);
+    free(p);
+}
+static int ps_cmp_gsix(const void* a, const void* b)
+{
+    const uint32_t x = *(const uint32_t*)a, y = *(const uint32_t*)b;
+    const int c = ps_cmp_gs(s_gs + (size_t)PS_GW * x, s_gs + (size_t)PS_GW * y);
+    return c ? c : x < y ? -1 : x > y;
+}
+static void ps_report_stackpc(uint32_t n)          /* before the stacks are sorted; numbers them as that sort will */
+{
+    uint32_t* ix = (uint32_t*)malloc(sizeof(uint32_t) * (n ? n : 1));
+    ps_pv* p = (ps_pv*)malloc(sizeof(ps_pv) * (n ? n : 1));
+    if (ix && p) {
+        for (uint32_t i = 0; i < n; i++) ix[i] = i;
+        qsort(ix, n, sizeof *ix, ps_cmp_gsix);
+        uint32_t id = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            if (i && ps_cmp_gs(s_gs + (size_t)PS_GW * ix[i - 1], s_gs + (size_t)PS_GW * ix[i])) id++;
+            p[i].pc = s_gsp[ix[i]]; p[i].v = id;
+        }
+        ps_print_pv(p, n, "[gspc]", -1, 0);
+    }
+    free(ix); free(p);
+}
 static void ps_report(void)
 {
+    struct timespec r0, r1; clock_gettime(CLOCK_MONOTONIC, &r0);
     fprintf(stderr, "[prof] anchor %llx\n", (unsigned long long)(uintptr_t)&ps3_thread_place);
     for (int k = 0; k < s_npt && k < PS_MAXT; k++) {
         if (!s_pt[k].ready) continue;
         const uint32_t n = s_pt[k].n;
         fprintf(stderr, "[prof] thread %d '%s' samples %u\n", k, s_pt[k].name, n);
+        if (n >= PS_MAXS) fprintf(stderr, "[prof] note: thread %d filled its buffer of %u samples before the window ended (PS3_SAMPLE_BUF)\n", k, n);
+        if (s_pt[k].ready == 2) fprintf(stderr, "[prof] note: thread %d has ended\n", k);
         if (!n) continue;
+        if (s_tag[k]) ps_report_tags(k, n);
         uint64_t* v = s_pt[k].s;
         qsort(v, n, PS_W * sizeof(uint64_t), ps_cmp_pair);
         ps_hit* h = (ps_hit*)malloc(sizeof(ps_hit) * n);
@@ -287,9 +401,9 @@ static void ps_report(void)
             i = j;
         }
         qsort(h, m, sizeof(ps_hit), ps_cmp_hit);
-        /* up to 6000 lines per thread (the whole hot set, for a link order),
+        /* up to PS3_SAMPLE_MAXPC (6000) lines per thread (the whole hot set, for a link order),
          * written in one go: one write per line was one USB write per line */
-        const uint32_t lim = m < 6000 ? m : 6000;
+        const uint32_t lim = m < s_ps_maxpc ? m : s_ps_maxpc;
         const size_t cap = (size_t)lim * 96 + 64;
         char* out = (char*)malloc(cap);
         if (out) {
@@ -305,6 +419,7 @@ static void ps_report(void)
     }
     if (s_gs_slot >= 0 && s_gs) {
         const uint32_t n = s_pt[s_gs_slot].n;
+        if (s_gsp) ps_report_stackpc(n);
         qsort(s_gs, n, PS_GW * sizeof(uint32_t), ps_cmp_gs);
         const size_t cap = (size_t)n * (12 + 9 * PS_GW) + 128;
         char* out = (char*)malloc(cap);
@@ -323,6 +438,8 @@ static void ps_report(void)
             free(out);
         }
     }
+    clock_gettime(CLOCK_MONOTONIC, &r1);
+    fprintf(stderr, "[prof] report took %.1f ms\n", (double)(r1.tv_sec - r0.tv_sec) * 1e3 + (double)(r1.tv_nsec - r0.tv_nsec) / 1e6);
     fflush(stderr);
 }
 /* PS3_SAMPLE=trigger,<secs>: the window starts at ps3_sample_trigger() (the
@@ -344,8 +461,10 @@ static void* ps_sampler(void* arg)
         clock_gettime(CLOCK_MONOTONIC, &t);
         if ((t.tv_sec - t0.tv_sec) >= s_ps_secs) break;
         const int nt = s_npt;
+        pthread_mutex_lock(&s_ps_end_lock);
         for (int k = 0; k < nt && k < PS_MAXT; k++)
-            if (__atomic_load_n(&s_pt[k].ready, __ATOMIC_ACQUIRE)) pthread_kill(s_pt[k].t, SIGUSR1);
+            if (__atomic_load_n(&s_pt[k].ready, __ATOMIC_ACQUIRE) == 1) pthread_kill(s_pt[k].t, SIGUSR1);
+        pthread_mutex_unlock(&s_ps_end_lock);
         usleep(1000);
     }
     s_ps_on = 0;
@@ -369,6 +488,11 @@ static void ps_init(void)
         const char* c = strchr(e, ',');
         if (c) s_ps_secs = atoi(c + 1);
     } else if (sscanf(e, "%d,%d", &s_ps_start, &s_ps_secs) < 1) return;
+    { const char* o = getenv("PS3_SAMPLE_BUF"); const int v = o ? atoi(o) : 0; if (v >= 1000) s_ps_maxs = v > 200000 ? 200000u : (uint32_t)v; }
+    s_ps_end_ok = pthread_key_create(&s_ps_end_key, ps_thread_end) == 0;
+    { const char* o = getenv("PS3_SAMPLE_MAXPC"); const int v = o ? atoi(o) : 0; if (v > 0) s_ps_maxpc = v > PS_MAXS ? PS_MAXS : (uint32_t)v; }
+    { const char* o = getenv("PS3_SAMPLE_STACKPC"); s_ps_stackpc = o && atoi(o) > 0; }
+    { const char* o = getenv("PS3_SAMPLE_MODULES"); ps3_prof_tags = o && atoi(o) > 0; }
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = ps_on_signal;
@@ -427,6 +551,7 @@ void ps3_thread_place(const char* name)
     s_pt[k].t = pthread_self();
     { volatile uint64_t here = 0; s_pt[k].top = (uint64_t)(uintptr_t)&here; }
     t_ps_slot = k;
+    if (s_ps_end_ok) pthread_setspecific(s_ps_end_key, (void*)(intptr_t)(k + 1));
     __atomic_store_n(&s_pt[k].ready, 1, __ATOMIC_RELEASE);
 }
 #endif

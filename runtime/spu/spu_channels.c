@@ -2250,7 +2250,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
             spu_evstat_wait(ctx);
             spu_evwait_note(ctx->resv_ea, ps3_qpc_us() - t0);
         }
-        if (s_ft_task_any && t_ft_task_who) spu_ft_spin_note(ctx, (ctx->event_status & ctx->event_mask) != 0);
+        if (s_ft_task_any && PS3_FT_ON() && t_ft_task_who) spu_ft_spin_note(ctx, (ctx->event_status & ctx->event_mask) != 0);
     }
 
     uint32_t v = 0;

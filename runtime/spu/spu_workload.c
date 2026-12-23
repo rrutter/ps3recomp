@@ -409,6 +409,7 @@ typedef struct {
     uint32_t            taskset_ea;   /* captured race-free at dispatch (globals get clobbered) */
     uint32_t            taskid;
     unsigned long long  t_dispatch_us;  /* SPU_TASK_STATS: when the PPU dispatched it */
+    uint64_t            t_ft_dispatch;  /* event trace (ps3_ftrace.h): the same moment on its clock, 0 = trace off */
     spu_task_pool_item  pool_item;    /* PS3RECOMP_SPU_TASK_POOL hand-off */
     void*               free_next;    /* the job free list (spu_async_job_get / _put) */
 } spu_async_job;
@@ -1129,6 +1130,17 @@ static void spu_task_stats_add(int image_id, unsigned long long start_us, unsign
 #endif
 }
 
+/* Event trace: a task's start. Kind 27 = from the dispatch to here (the wake delay), who = the task slot, a = image. */
+extern uint32_t spu_ft_task_begin(void);
+static uint64_t spu_ft_task_start(const spu_async_job* j)
+{
+    const uint32_t who = spu_ft_task_begin();
+    if (!who) return 0;
+    const uint64_t t = ps3_ft_now();
+    if (j->t_ft_dispatch) ps3_ft_span(27, who, (uint32_t)j->image_id, 0, j->t_ft_dispatch, t);
+    return t;
+}
+
 #ifdef _WIN32
 /* One task on the calling host thread: a fresh one (spu_async_thread) or a
  * reused pool thread (PS3RECOMP_SPU_TASK_POOL). Everything per-task, including
@@ -1138,7 +1150,7 @@ extern void spu_ft_task_end(uint32_t image_id, uint64_t t0);
 static void spu_async_task_body(void* p) {
     ps3_thread_name("spu job");
     const uint32_t ft_img = (uint32_t)((spu_async_job*)p)->image_id;   /* p is freed by spu_async_run */
-    const uint64_t ft_t0 = spu_ft_task_begin() ? ps3_ft_now() : 0;
+    const uint64_t ft_t0 = spu_ft_task_start((spu_async_job*)p);
     /* Reserve handler headroom so a stack overflow in lifted SPU code (e.g. a
      * runaway brsl recursion) can actually reach the STACKOVERFLOW reporter
      * instead of killing the process silently with 0x80000001. */
@@ -1177,7 +1189,7 @@ extern uint32_t spu_ft_task_begin(void);
 extern void spu_ft_task_end(uint32_t image_id, uint64_t t0);
 static void spu_async_task_body_posix(void* p) {
     const uint32_t ft_img = (uint32_t)((spu_async_job*)p)->image_id;
-    const uint64_t ft_t0 = spu_ft_task_begin() ? ps3_ft_now() : 0;
+    const uint64_t ft_t0 = spu_ft_task_start((spu_async_job*)p);
     /* named once per host thread, as on Windows: the PS5 sampler (PS3_SAMPLE_THREADS
      * "spu job") and the title's placement hook see the pool threads */
     { static __thread int t_named; if (!t_named) { t_named = 1; ps3_thread_name("spu job"); } }
@@ -1837,6 +1849,7 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
     j->image = image; j->image_size = image_size; j->args_ea = args_ea;
     j->fn = fn; j->image_id = image_id;
     j->t_dispatch_us = spu_task_stats_on() ? ps3_qpc_us() : 0;
+    j->t_ft_dispatch = PS3_FT_ON() ? ps3_ft_now() : 0;
     /* Capture the taskset+taskid NOW (PPU thread, right after cellSpursCreateTask
      * set the globals for THIS task). Reading them later in the async thread races
      * the next CreateTask overwriting the single-slot globals -- with two audio
