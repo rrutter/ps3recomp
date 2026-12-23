@@ -462,7 +462,14 @@ typedef struct spu_context {
      * now running this context resolved them, and that thread's identity.
      * Written only by the thread running the context. */
     void* ts_owner;
-    void* ts_slot[16];
+    void* ts_slot[20];
+
+    /* A port's per-context call counter (Heavenly Sword: the sampling counter of
+     * its lean-exit side-by-side check, scripts/spu_lean_exits.py --ab). A plain
+     * field, not a thread-local: on the PS5 every thread-local access is an
+     * emulated-TLS call (flight 203: 11 M a second for that counter alone).
+     * Written only by the thread running the context. */
+    unsigned lean_n;
 } spu_context;
 
 /* event_status is written from more than one host thread: the SPU's own
@@ -997,6 +1004,8 @@ extern SPU_THREAD_LOCAL unsigned g_spu_pch_n;
 #define SPU_TS_WJ_CAP 12   /* g_wwsjob_capture_ctx */
 #define SPU_TS_LLFAIL 13   /* g_spu_cnt_llfail */
 #define SPU_TS_WJ_TRACE 14 /* t_trace (wwsjob_native.c) */
+#define SPU_TS_DMAREP 15   /* t_rep, the same-transfer repeat watch (mfc_submit, spu_dma.h) */
+#define SPU_TS_LLSPIN 16   /* t_llspin, the GETLLAR spin report (spu_mfc_atomic, spu_channels.c) */
 #if PS3RECOMP_SPU_CTX_TRAMP && (defined(__x86_64__) || defined(_M_X64)) && !defined(_WIN32)
 /* This thread's identity: pthread_self(). Declared const so a function that
  * touches several of these variables asks once. (Flight 42 keyed on %fs:0, the

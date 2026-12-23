@@ -1444,11 +1444,17 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
      * time. Below that, back off 1 ms per repeat rather than spinning. */
     /* One thread-local object: every Darwin TLV access is a call, and this
      * runs on every MFC command. */
-    { static SPU_THREAD_LOCAL struct { uint32_t last_ea, last_lsa, rep; unsigned long long since; } t_rep;
-#define s_last_ea  t_rep.last_ea
-#define s_last_lsa t_rep.last_lsa
-#define s_rep      t_rep.rep
-#define s_since    t_rep.since
+    /* Reached through SPU_TS (the context caches this thread's address of it):
+     * on the PS5 every thread-local access is an emulated-TLS call, and this
+     * runs on every MFC command (flight 203: 1.1 M a second). Same object,
+     * same per-thread state. Only spu_channels.c submits commands, so there is
+     * one t_rep in the program and the slot names it unambiguously. */
+    { static SPU_THREAD_LOCAL struct spu_dma_rep { uint32_t last_ea, last_lsa, rep; unsigned long long since; } t_rep;
+      struct spu_dma_rep* const t_rp = SPU_TS(spu, SPU_TS_DMAREP, t_rep);
+#define s_last_ea  t_rp->last_ea
+#define s_last_lsa t_rp->last_lsa
+#define s_rep      t_rp->rep
+#define s_since    t_rp->since
       static uint32_t s_limit = 0; static unsigned long long s_secs, s_backoff_ms;
       extern unsigned long long ps3_ms_now(void);
       if (!s_limit) { const char* e = getenv("SPU_DMA_REPEAT_LIMIT");

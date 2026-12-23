@@ -1292,9 +1292,12 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
          * that nobody is releasing (a ticket lock, a counter barrier). Say so
          * once per line with the line's head, so the stuck word is visible
          * without a per-function probe. */
-        { static SPU_THREAD_LOCAL uint32_t t_ea; static SPU_THREAD_LOCAL unsigned long t_n;
-          if (ea != t_ea) { t_ea = ea; t_n = 0; }
-          else if (++t_n == 4000000) {
+        { /* this thread's last line and its count, through SPU_TS: two emulated-TLS
+           * calls per GETLLAR on the PS5 before (flight 203: 0.9 M a second) */
+          static SPU_THREAD_LOCAL struct spu_llspin { uint32_t ea; unsigned long n; } t_llspin;
+          struct spu_llspin* const sp = SPU_TS(ctx, SPU_TS_LLSPIN, t_llspin);
+          if (ea != sp->ea) { sp->ea = ea; sp->n = 0; }
+          else if (++sp->n == 4000000) {
               const uint8_t* m = vm_base + ea;
               fprintf(stderr, "[spu-spin] img=%d pc=0x%05X lr=0x%05X GETLLAR ea=0x%08X x4M; line:"
                               " %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X\n",
@@ -2020,9 +2023,16 @@ static void spu_ft_wait_span(spu_context* ctx, uint32_t channel, uint64_t t0)
 static SPU_TLS uint32_t t_ft_task_who;
 static SPU_TLS uint64_t t_ft_spin0;
 static uint32_t s_ft_task_slots;
+/* Nonzero once any thread has taken a task slot. A thread's t_ft_task_who is
+ * set only after this, by that same thread, so while this reads 0 the
+ * thread's own slot is 0 too: the hot read in the event-status path asks this
+ * plain global first and touches the thread-local (an emulated-TLS call on
+ * the PS5, 0.35 M a second in flight 203) only when the trace ever ran. */
+static volatile int s_ft_task_any;
 uint32_t spu_ft_task_begin(void)
 {
     if (!PS3_FT_ON()) return 0;
+    if (!s_ft_task_any) s_ft_task_any = 1;
     if (!t_ft_task_who) t_ft_task_who = __atomic_add_fetch(&s_ft_task_slots, 1, __ATOMIC_RELAXED);
     t_ft_spin0 = 0;
     return t_ft_task_who;
@@ -2240,7 +2250,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
             spu_evstat_wait(ctx);
             spu_evwait_note(ctx->resv_ea, ps3_qpc_us() - t0);
         }
-        if (t_ft_task_who) spu_ft_spin_note(ctx, (ctx->event_status & ctx->event_mask) != 0);
+        if (s_ft_task_any && t_ft_task_who) spu_ft_spin_note(ctx, (ctx->event_status & ctx->event_mask) != 0);
     }
 
     uint32_t v = 0;
