@@ -3,6 +3,7 @@
  */
 
 #include "sys_event.h"
+#include "../spu/spu_coherency.h"      /* g_ps3_slotrec */
 #include "sys_ppu_thread.h"         /* ppu_thread_note_block */
 #include "../ps3_log.h"
 #include "sys_timer.h"             /* lv2_usec_deadline: sub-ms timed waits */
@@ -975,6 +976,7 @@ static int event_queue_push(sys_event_queue_info* q, const sys_event_t* evt)
       if (qi >= 0 && qi < SYS_EVENT_QUEUE_MAX) { s_last_evt[qi] = *evt; s_have_last_evt[qi] = 1; s_pushes[qi]++;
           const unsigned r = s_ring_n[qi]++ % EVQ_RING;
           s_ring[qi][r] = *evt; } }
+    if (g_ps3_slotrec && (evt->data2 >> 32) == 0xAu) g_ps3_slotrec(3, (uint32_t)(q - g_sys_event_queues) + 1u, (uint32_t)evt->data2, (uint32_t)evt->data1);
     /* EVT_PUSHLOG=<qid>: log every push to that queue with the host caller, to
      * find which producer feeds a queue when nothing logs a port_send. */
     { static int s_q = -1; if (s_q < 0) { const char* e = getenv("EVT_PUSHLOG"); s_q = e ? atoi(e) : 0; }
@@ -1021,6 +1023,7 @@ static int event_queue_push(sys_event_queue_info* q, const sys_event_t* evt)
     }
 
     if (q->count >= q->capacity) {
+        if (g_ps3_slotrec && (evt->data2 >> 32) == 0xAu) g_ps3_slotrec(5, (uint32_t)(q - g_sys_event_queues) + 1u, (uint32_t)evt->data2, (uint32_t)evt->data1);   /* refused */
 #ifdef _WIN32
         LeaveCriticalSection(&q->lock);
 #else

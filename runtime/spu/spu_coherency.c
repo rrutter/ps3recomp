@@ -268,8 +268,8 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
     spu_coh_pages_mark(ea);   /* the page byte first: a store that sees the bit sees the byte */
     if (!(s_spu_bitmap[line >> 3] & bit))       /* the SPU's own mark first: see spu_coh_reserve_fast */
         __atomic_fetch_or(&s_spu_bitmap[line >> 3], bit, __ATOMIC_SEQ_CST);
-    if (!(s_coh_bitmap[line >> 3] & bit))
-        s_coh_bitmap[line >> 3] |= bit;
+    if (!(s_coh_bitmap[line >> 3] & bit))       /* a full fence: the mark is out before the caller copies the line (see stwcx_value_late_mark) */
+        __atomic_fetch_or(&s_coh_bitmap[line >> 3], bit, __ATOMIC_SEQ_CST);
     if (!g_spu_coh_bits)
         g_spu_coh_bits = s_coh_bitmap;
 
@@ -474,6 +474,8 @@ static inline int spu_coh_holds(const spu_context* c, uint32_t line)
            (__atomic_load_n(&c->resv_ea, __ATOMIC_RELAXED) & ~127u) == line;
 }
 
+void (*g_ps3_slotrec)(int kind, uint32_t ea, uint32_t oldw, uint32_t neww); uint32_t g_ps3_slotrec_lo, g_ps3_slotrec_span;
+void (*g_ps3_slot_send)(uint32_t port, uint32_t value, uint32_t queue, uint32_t resv_ea);
 int spu_coh_reserve_fast(spu_context* ctx, uint32_t ea)
 {
     if (!ctx || !__atomic_load_n(&ctx->coh_listed, __ATOMIC_RELAXED) ||

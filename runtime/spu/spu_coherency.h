@@ -26,6 +26,21 @@
 #define SPU_COHERENCY_H
 
 #include "spu_context.h"
+/* A port may record what happens to a range of lock lines (first word of each 256-byte step): kind 1 = an SPU's PUTLLC went through (called
+ * under the lock-line lock), 2 = a PPU store-conditional went through, 3 = an event push (ea = data2 >> 32, oldw = data2, neww = data1),
+ * 5 = that push was refused, the queue is full (same arguments),
+ * 6 = an SPU's GETLLAR (neww = the word it read). Null: nothing is called.
+ * g_ps3_slot_send: an SPU is about to send a user event: port, its 24-bit value, the queue's id, the line the SPU last reserved. */
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern void (*g_ps3_slotrec)(int kind, uint32_t ea, uint32_t oldw, uint32_t neww);
+extern uint32_t g_ps3_slotrec_lo, g_ps3_slotrec_span;
+extern void (*g_ps3_slot_send)(uint32_t port, uint32_t value, uint32_t queue, uint32_t resv_ea);
+#ifdef __cplusplus
+}
+#endif
+#define PS3_SLOTREC(kind, ea, o, n) do { if (__builtin_expect((uint32_t)(ea) - g_ps3_slotrec_lo < g_ps3_slotrec_span, 0)) g_ps3_slotrec(kind, (uint32_t)(ea), o, n); } while (0)
 
 #include <stdint.h>
 

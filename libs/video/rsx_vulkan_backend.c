@@ -2201,6 +2201,11 @@ static void vk_window_open(const char* title)
     wc.hInstance = GetModuleHandleA(NULL);
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     wc.lpszClassName = "ps3recomp_vulkan";
+    /* the program's own icon, if one was linked in (icon resource 1); without it Windows shows its default */
+    wc.hIcon = (HICON)LoadImageA(wc.hInstance, MAKEINTRESOURCEA(1), IMAGE_ICON,
+                                 GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_SHARED);
+    wc.hIconSm = (HICON)LoadImageA(wc.hInstance, MAKEINTRESOURCEA(1), IMAGE_ICON,
+                                   GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED);
     RegisterClassExA(&wc);   /* a second init finds the class already registered */
     RECT wr = { 0, 0, (LONG)s_vk.width, (LONG)s_vk.height };
     AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
@@ -2360,6 +2365,11 @@ static void vk_window_open(const char* title)
         return;
     }
     SDL_SetWindowMinimumSize(s_vk.window, 320, 180);
+    {   /* PS3_WINDOW_ICON=<file.bmp> */
+        const char* ico = getenv("PS3_WINDOW_ICON");
+        SDL_Surface* sf = ico && *ico ? SDL_LoadBMP(ico) : NULL;
+        if (sf) { SDL_SetWindowIcon(s_vk.window, sf); SDL_FreeSurface(sf); }
+    }
     if (flags & SDL_WINDOW_FULLSCREEN_DESKTOP) SDL_ShowCursor(SDL_DISABLE);
     unsigned n = 0;
     if (!SDL_Vulkan_GetInstanceExtensions(s_vk.window, &n, NULL) || n == 0 || n > 16 ||
@@ -6906,7 +6916,9 @@ int rsx_vulkan_backend_pump_messages(void)
     if (!s_vk.windowed) return 0;
     MSG msg;
     int quit = 0;
-    {   /* "<title> | FPS: N" once a second, as the D3D12 window shows */
+    static int s_fps_title = -1;   /* PS3_TITLE_FPS=0: the plain title */
+    if (s_fps_title < 0) { const char* e = getenv("PS3_TITLE_FPS"); s_fps_title = !(e && *e == '0'); }
+    if (s_fps_title) {   /* "<title> | FPS: N" once a second, as the D3D12 window shows */
         static ULONGLONG t0; static long n0;
         const ULONGLONG t = GetTickCount64();
         if (!t0) { t0 = t; n0 = s_vk_presents; }

@@ -1087,6 +1087,29 @@ static int spu_putllc_commit(uint8_t* mem, const uint8_t* snap, const uint8_t* l
     return 1;
 }
 
+#ifdef _WIN32
+/* SPU_LLYIELD=<n> (default 0 = off; Windows only): a SPURS task that has read the same lock line n times in a row and
+ * found it unchanged is waiting for another thread (Havok's semaphores and line locks). With fewer CPUs than such
+ * waiters, the thread they wait for gets its turn only when Windows ends theirs, and the game stands still. From the
+ * n-th look on, each one gives the CPU away first. No event is waited for, so none can be lost, and the program sees
+ * what it would have seen a little later. SPU_LLYIELD=auto: 2 on a PC with at most 8 logical CPUs, else off. */
+static int spu_llyield(void)
+{
+    static int v = -1;
+    if (__builtin_expect(v < 0, 0)) {
+        const char* e = getenv("SPU_LLYIELD"); int n = e ? atoi(e) : 0;
+        if (e && !strcmp(e, "auto")) {
+            DWORD_PTR pm = 0, sm = 0; int cpus = 0;
+            if (GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm)) cpus = __builtin_popcountll((unsigned long long)pm);
+            n = cpus > 0 && cpus <= 8 ? 2 : 0;
+            fprintf(stderr, "[spu-llyield] auto: %d logical CPUs, %s\n", cpus, n ? "on" : "off");
+        }
+        v = n > 0 ? n : 0;
+    }
+    return v;
+}
+#endif
+
 /* Returns 1 if `cmd` is an atomic line op and was handled here, else 0. */
 static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
 {
@@ -1278,6 +1301,10 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
          * the new value, finds no difference, and never raises the event. Nobody
          * wakes anybody. Snapshotting from `ls` makes a later store leave BOTH
          * stale, which is exactly what makes the lost-reservation event fire. */
+#ifdef _WIN32
+        const int same = !ctx->spu_group_id && spu_llyield() && ctx->resv_ea == ea &&
+                         !memcmp(ctx->resv_line, ls, MFC_ATOMIC_LINE);   /* unchanged since this program's last look */
+#endif
         memcpy(ctx->resv_line, ls, MFC_ATOMIC_LINE);   /* snapshot for compare */
         /* MFC_RdAtomicStat after a GETLLAR reads 4 (GETLLAR complete), not 0:
          * Havok's SPU allocator (GH3 collide task, LS 0xA66C) re-issues the
@@ -1286,6 +1313,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
         if (llar_fast && spu_llar_census_on())
             spu_llar_census_note(ctx->image_id, ctx->gpr[0]._u32[0] & SPU_LS_MASK, ea & ~127u, 1, 0);
         ctx->atomic_stat = 4;
+        PS3_SLOTREC(6, ea, 0, (((uint32_t)ls[0] << 24) | ((uint32_t)ls[1] << 16) | ((uint32_t)ls[2] << 8) | ls[3]));
         ctx->dbg_getllar++;
         (*SPU_TS(ctx, SPU_TS_LLAR, g_spu_cnt_llar))++;
         /* A GETLLAR re-issued millions of times on one line is an SPU spin-wait
@@ -1305,6 +1333,14 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
                       m[0],m[1],m[2],m[3], m[4],m[5],m[6],m[7], m[8],m[9],m[10],m[11], m[12],m[13],m[14],m[15]);
           } }
         if (!llar_fast) spu_lockline_unlock();
+#ifdef _WIN32
+        if (spu_llyield()) {
+            static SPU_THREAD_LOCAL int t_same;
+            if (!same) t_same = 0;
+            else if (t_same + 1 >= spu_llyield()) Sleep(0);
+            else t_same++;
+        }
+#endif
         /* SPU_LLARWATCH=<hex EA>: every GETLLAR of that line, with the LSA it
          * used and the first word as it lands in BOTH places.
          *
@@ -1390,6 +1426,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
              * successful PUTLLC, it does not report it lost. Already under the
              * lock-line lock, which is what spu_coh_notify_write expects. */
             ctx->resv_valid = 0;
+            PS3_SLOTREC(1, ea, (((uint32_t)ctx->resv_line[0] << 24) | ((uint32_t)ctx->resv_line[1] << 16) | ((uint32_t)ctx->resv_line[2] << 8) | ctx->resv_line[3]), (((uint32_t)ls[0] << 24) | ((uint32_t)ls[1] << 16) | ((uint32_t)ls[2] << 8) | ls[3]));
             { static int s_w = -1;
               if (s_w < 0) s_w = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
               if (s_w) { static unsigned long long n;

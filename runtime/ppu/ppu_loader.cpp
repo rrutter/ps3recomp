@@ -1387,10 +1387,84 @@ static inline void wj_kick_if(uint64_t ea, int ok)
     if (ok && ((uint32_t)ea - g_wj_hdr[0] < 16u || (uint32_t)ea - g_wj_hdr[1] < 16u) && g_wj_hdr[0])
         wwsjob_native_kick();
 }
+extern "C" { extern void (*g_ps3_slotrec)(int kind, uint32_t ea, uint32_t oldw, uint32_t neww); extern uint32_t g_ps3_slotrec_lo, g_ps3_slotrec_span; }
+#define PS3_SLOTREC(kind, ea, o, n) do { if (__builtin_expect((uint32_t)(ea) - g_ps3_slotrec_lo < g_ps3_slotrec_span, 0)) g_ps3_slotrec(kind, (uint32_t)(ea), o, n); } while (0)
+/* PPU_STWCX_VALUE=1 (off unless set; the PS5 program sets it, ps5title/hs_env_best.h): a store-conditional on a line no SPU has reserved is one compare-exchange, without the slot
+ * lock and without looking through the other threads' reservations.
+ *
+ * Exact for a game whose load-reserve / store-conditional pairs read no shared memory in between, so that the stored value
+ * depends on the word itself and on registers only. The lock and the scan tell "never changed" from "changed and changed
+ * back". For such a pair the two cannot be told apart by the program: a store that succeeds because the word holds the
+ * loaded value again is the run in which the thread executed its load-reserve a moment later. A pair that reads through
+ * the loaded value before its store (a lock-free list's pop) does need them: check a game's pairs first. Heavenly Sword:
+ * scripts/lwarx_shapes.py, 1,475 pairs, one with a load in between, and that one reads its own stack.
+ * Lines an SPU has reserved take the full path as before (lock-line lock, notice to the SPU, reservation breaks).
+ *
+ * =2: the full path, and counts how often it refuses a store although the word holds the loaded value.
+ * PPU_STWCX_VALUE_AB=<secs>: on and off in turns, "[stwcx-value] on|off". */
+static int g_stwcx_value = -1; static int s_stwcx_value_ab;
+static DWORD WINAPI stwcx_value_ab_thread(LPVOID)
+{
+    for (int on = 1;; on = !on) {
+        __atomic_store_n(&g_stwcx_value, on, __ATOMIC_RELAXED);
+        fprintf(stderr, "[stwcx-value] %s\n", on ? "on" : "off"); fflush(stderr);
+        Sleep((DWORD)s_stwcx_value_ab * 1000u);
+    }
+    return 0;
+}
+static __attribute__((noinline)) int stwcx_value_resolve(void)
+{
+    int expect = -1;
+    if (!__atomic_compare_exchange_n(&g_stwcx_value, &expect, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return expect;
+    const char* e = getenv("PPU_STWCX_VALUE"); int m = e ? atoi(e) : 0; if (m < 0 || m > 2) m = 0;
+    e = getenv("PPU_STWCX_VALUE_AB"); s_stwcx_value_ab = e && atoi(e) > 0 ? atoi(e) : 0;
+    /* the diagnostics of the full path, and the open-reservation count, need the full path */
+    if (getenv("PPU_CASWATCH") || getenv("PPU_CAS_FAIL") || getenv("RESV_DIAG") || g_resv_open_active > 0) { m = 0; s_stwcx_value_ab = 0; }
+    if (m || s_stwcx_value_ab) fprintf(stderr, "[stwcx-value] plain compare-exchange off SPU lines: mode %d, turns %d s\n", m, s_stwcx_value_ab);
+    __atomic_store_n(&g_stwcx_value, m, __ATOMIC_RELAXED);
+    if (s_stwcx_value_ab) { HANDLE h = CreateThread(NULL, 0, stwcx_value_ab_thread, NULL, 0, NULL); if (h) CloseHandle(h); }
+    return m;
+}
+static inline int stwcx_value_mode(void)
+{
+    const int m = __atomic_load_n(&g_stwcx_value, __ATOMIC_RELAXED);
+    return __builtin_expect(m >= 0, 1) ? m : stwcx_value_resolve();
+}
+/* mode 2: calls, and refusals of a store whose word still holds the loaded value */
+static void stwcx_value_count(int refused_equal)
+{
+    static unsigned long long n, r;
+    if (refused_equal) { __atomic_add_fetch(&r, 1, __ATOMIC_RELAXED); return; }
+    const unsigned long long k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
+    if (!(k & 0x3FFFFFu)) { fprintf(stderr, "[stwcx-value] check: %llu store-conditionals, refused with the word unchanged %llu\n", k, __atomic_load_n(&r, __ATOMIC_RELAXED)); fflush(stderr); }
+}
+/* The test "has an SPU reserved this line" comes before the store. An SPU can take its FIRST reservation of the line in between:
+ * its copy then holds the old word. Its PUTLLC still fails, because that compares the line's contents and writes by
+ * compare-exchange; but it would get no lost-reservation event. So the line is tested again after the store. The store is a
+ * full fence and the SPU sets its mark with one before it copies the line, so either its copy has the new word or this test
+ * sees the mark. (An SPU's marks are never taken off: only a line's first reservation can fall into this gap.) */
+static void stwcx_value_late_mark(uint32_t ea)
+{
+    if (__builtin_expect(!spu_coh_is_reserved(ea), 1)) return;
+    spu_lockline_lock(); spu_coh_notify_write(ea); spu_lockline_unlock();
+    static unsigned long long n; const unsigned long long k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
+    if ((k & (k - 1)) == 0) { fprintf(stderr, "[stwcx-value] a line was marked during the store, notice sent after it: %llu\n", k); fflush(stderr); }
+}
 static int ppu_stwcx32_impl(uint64_t ea, uint32_t expected, uint32_t val);
 extern "C" int ppu_stwcx32(uint64_t ea, uint32_t expected, uint32_t val)
 {
+    const int vm = stwcx_value_mode();
+    if (vm == 1 && !spu_coh_is_reserved((uint32_t)ea)) {
+        uint32_t e = __builtin_bswap32(expected);
+        const int done = __atomic_compare_exchange_n((uint32_t*)(vm_base + ea), &e, __builtin_bswap32(val), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
+        if (done) { stwcx_value_late_mark((uint32_t)ea); PS3_SLOTREC(2, ea, expected, val); }
+        wj_kick_if(ea, done);
+        if (done && g_ww_lo && (uint32_t)ea >= g_ww_lo && (uint32_t)ea < g_ww_hi) ppu_ww_note_atomic((uint32_t)ea, val, 4, __builtin_return_address(0));
+        return done;
+    }
+    if (__builtin_expect(vm == 2, 0)) stwcx_value_count(0);
     const int ok = ppu_stwcx32_impl(ea, expected, val);
+    if (ok) PS3_SLOTREC(2, ea, expected, val);
     wj_kick_if(ea, ok);
     return ok;
 }
@@ -1410,7 +1484,10 @@ static int ppu_stwcx32_impl(uint64_t ea, uint32_t expected, uint32_t val)
     if (resv_diag() && self) resv_check_reg(self);
     volatile LONG* L = resv_slot(ea);
     resv_lock(L);
-    if (self && self->reserve_addr != (uint32_t)ea) { resv_unlock(L); return 0; }   /* reservation lost */
+    if (self && self->reserve_addr != (uint32_t)ea) {   /* reservation lost */
+        if (__atomic_load_n(&g_stwcx_value, __ATOMIC_RELAXED) == 2 && *(volatile uint32_t*)(vm_base + ea) == exp_raw) stwcx_value_count(1);
+        resv_unlock(L); return 0;
+    }
     /* On a line an SPU has reserved, take the lock-line lock around the CAS and
      * notify: the same serialization the coherent stores use, so a PPU commit
      * cannot land inside an SPU PUTLLC's compare/commit window (nor the
@@ -1493,6 +1570,13 @@ static int ppu_stwcx32_impl(uint64_t ea, uint32_t expected, uint32_t val)
 static int ppu_stdcx64_impl(uint64_t ea, uint64_t expected, uint64_t val);
 extern "C" int ppu_stdcx64(uint64_t ea, uint64_t expected, uint64_t val)
 {
+    if (stwcx_value_mode() == 1 && !spu_coh_is_reserved((uint32_t)ea) && !g_ww_lo) {
+        uint64_t e = __builtin_bswap64(expected);
+        const int done = __atomic_compare_exchange_n((uint64_t*)(vm_base + ea), &e, __builtin_bswap64(val), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
+        if (done) stwcx_value_late_mark((uint32_t)ea);
+        wj_kick_if(ea, done);
+        return done;
+    }
     const int ok = ppu_stdcx64_impl(ea, expected, val);
     wj_kick_if(ea, ok);
     return ok;

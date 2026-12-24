@@ -40,6 +40,7 @@ extern void spu_raw_note_image(uint32_t src_ea, uint32_t entry);
 #include "../spu/spu_lifted_job.h"   /* spu_run_interp_job — run un-lifted SPU images */
 #include "../spu/spu_lifted_thread.h" /* run a thread's own image, lifted */
 #include "../spu/spu_context.h"       /* the architectural context that runs it */
+#include "../spu/spu_coherency.h"  /* g_ps3_slot_send */
 #include "../spu/spu_workload.h"   /* the content-fingerprint registry */
 #include "sys_event.h"
 
@@ -1791,6 +1792,7 @@ static int spu_deliver_user_event(spu_context* spu, uint32_t value)
         }
         result = CELL_ENOTCONN;
         if (queue) {
+            if (g_ps3_slot_send) g_ps3_slot_send(port, value & 0xFFFFFFu, queue, spu->resv_ea);
             int rc = sys_event_queue_push_by_id(queue, 0xFFFFFFFF53505501ull,
                 spu->spu_id, ((uint64_t)port << 32) | (value & 0xFFFFFFu), data);
             /* A full queue answers EBUSY, as lv2 does -- but the SPURS task code

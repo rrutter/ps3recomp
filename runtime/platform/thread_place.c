@@ -18,6 +18,9 @@
  * (driver, OS) are left alone. The layout is read from Windows, nothing is
  * hard-coded; with one L3 domain the critical threads still get their own
  * cores and the rest run anywhere. PS3_THREAD_PIN_LOG=1 prints the placement.
+ * PS3_THREAD_PIN=auto: as 1, but only when that domain has eight cores, one for each of those threads
+ * (three and the five workers). With fewer, the workers share what is left while other cores idle, and
+ * the scheduler does better by itself. =1 asks for the placement on four cores and up.
  */
 #ifdef _WIN32
 #include <windows.h>
@@ -36,7 +39,8 @@ static int s_on = -1, s_log;
 static void place_init(void)
 {
     const char* e = getenv("PS3_THREAD_PIN");
-    s_on = e ? atoi(e) : 0;   /* 1: a core each; 2: the critical threads share the die */
+    const int autom = e && !strcmp(e, "auto");
+    s_on = autom ? 1 : e ? atoi(e) : 0;   /* 1: a core each; 2: the critical threads share the die */
     const char* l = getenv("PS3_THREAD_PIN_LOG");
     s_log = l && *l == '1';
     if (!s_on) return;
@@ -65,7 +69,10 @@ static void place_init(void)
     if (!s_die) s_die = all;
     for (int i = 0; i < s_ncore; i++) if ((s_core[i] & s_die) == s_core[i]) s_die_core[s_ndie++] = i;
     s_rest = all & ~s_die;
-    if (s_ndie < 4) { s_on = 0; return; }   /* too small to dedicate cores */
+    if (s_ndie < (autom ? 8 : 4)) {         /* too small to dedicate cores */
+        if (s_log) fprintf(stderr, "[pin] first L3 die has %d cores: no placement\n", s_ndie);
+        s_on = 0; return;
+    }
     if (s_log) fprintf(stderr, "[pin] %d cores, first L3 die %d cores (mask %llX), rest %llX\n",
                        s_ncore, s_ndie, (unsigned long long)s_die, (unsigned long long)s_rest);
 }
