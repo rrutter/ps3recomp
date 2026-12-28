@@ -339,7 +339,7 @@ def lift_module(raw, name, outdir, tmp_elf, merge_chunks, code_end=None,
     with open(tmp_elf, "wb") as f:
         f.write(elf)
 
-    cmd = [sys.executable, LIFTER, "--auto-functions", tmp_elf, "--base", hex(base),
+    cmd = [sys.executable, "-X", "utf8", LIFTER, "--auto-functions", tmp_elf, "--base", hex(base),
            "--symbol-prefix", prefix, "-o", outsub,
            "--source-name", "spu_recomp.c", "--header-name", "spu_recomp.h"]
     end = code_end or CODE_END.get(name)
@@ -354,7 +354,7 @@ def lift_module(raw, name, outdir, tmp_elf, merge_chunks, code_end=None,
         inside = [a for a in inside if int(a, 0) < code_end]
     if inside:
         cmd += ["--extra-funcs", ",".join(inside)]
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
     if r.returncode != 0:
         print(f"  FAIL {name}\n{r.stderr}", file=sys.stderr)
         return None
@@ -460,7 +460,7 @@ def main():
 
     if os.path.exists(tmp_elf):
         os.remove(tmp_elf)
-    with open(os.path.join(OUTDIR, "jobmods_manifest.json"), "w") as f:
+    with open(os.path.join(OUTDIR, "jobmods_manifest.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2)
     emit_register(manifest, register_c, args.symbol_prefix)
     tot_unsup = sum(m["unsupported"] for m in manifest)
@@ -496,7 +496,7 @@ def lift_engine_elf(args, register_c):
         manifest.append(m)
     if os.path.exists(tmp_elf):
         os.remove(tmp_elf)
-    with open(os.path.join(args.out, "jobmods_manifest.json"), "w") as f:
+    with open(os.path.join(args.out, "jobmods_manifest.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2)
     emit_register_verified(manifest, code, register_c, args.symbol_prefix)
     tot_unsup = sum(m["unsupported"] for m in manifest)
@@ -546,7 +546,7 @@ def emit_register(manifest, REGISTER_C, sym_prefix):
     L.append("}")
     L.append("")
     os.makedirs(os.path.dirname(REGISTER_C), exist_ok=True)
-    with open(REGISTER_C, "w") as f:
+    with open(REGISTER_C, "w", encoding="utf-8") as f:
         f.write("\n".join(L))
     print(f"Wrote {REGISTER_C} ({len(manifest)} modules, image ids "
           f"{JOBMOD_IMAGE_BASE}..{JOBMOD_IMAGE_BASE + len(manifest) - 1})")
@@ -613,7 +613,7 @@ def emit_register_verified(manifest, code, REGISTER_C, sym_prefix):
     L.append("}")
     L.append("")
     os.makedirs(os.path.dirname(REGISTER_C) or ".", exist_ok=True)
-    with open(REGISTER_C, "w") as f:
+    with open(REGISTER_C, "w", encoding="utf-8") as f:
         f.write("\n".join(L))
     print(f"Wrote {REGISTER_C} ({len(manifest)} modules as verified regions, image ids "
           f"{JOBMOD_IMAGE_BASE}..{JOBMOD_IMAGE_BASE + len(manifest) - 1})")

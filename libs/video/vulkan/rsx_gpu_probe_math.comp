@@ -1,0 +1,42 @@
+#version 450
+// HS_GPU_PROBE: float operations over a table, for a bit for bit comparison with the CPU (rsx_gpu_probe.c).
+// PRECISE = the SPIR-V NoContraction decoration; RMODE bits (float controls): 1 round to nearest,
+// 2 round toward zero, 4 keep denormals, 8 flush them (an SPU truncates and flushes). A driver that does not offer a mode may crash on it.
+#if RMODE != 0
+#extension GL_EXT_spirv_intrinsics : require
+#endif
+#if RMODE & 1
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4467], 4462, 32);
+#endif
+#if RMODE & 2
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4468], 4463, 32);
+#endif
+#if RMODE & 4
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 32);
+#endif
+#if RMODE & 8
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4465], 4460, 32);
+#endif
+#ifdef PRECISE
+#define P precise
+#else
+#define P
+#endif
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer I { uint v[]; } i_;
+layout(std430, binding = 1) writeonly buffer O { uint v[]; } o_;
+void main()
+{
+    uint k = gl_GlobalInvocationID.x;
+    P float a = uintBitsToFloat(i_.v[3 * k]), b = uintBitsToFloat(i_.v[3 * k + 1]), c = uintBitsToFloat(i_.v[3 * k + 2]);
+    P float r0 = a + b, r1 = a - b, r2 = a * b, r3 = fma(a, b, c), r4 = a * b + c, r5 = a / b, r6 = sqrt(a), r7 = 1.0 / a;
+    // division and square root made exact again with fused steps (round to nearest only, away from the range limits)
+    P float y = 1.0 / b; P float e = fma(-b, y, 1.0); y = fma(e, y, y);
+    P float q = a * y; P float r = fma(-b, q, a); P float r8 = fma(r, y, q);
+    P float s = sqrt(a); P float h = 0.5 / s; P float t = fma(-s, s, a); P float r9 = fma(t, h, s);
+    uint d = 10u * k;
+    o_.v[d] = floatBitsToUint(r0); o_.v[d + 1u] = floatBitsToUint(r1); o_.v[d + 2u] = floatBitsToUint(r2);
+    o_.v[d + 3u] = floatBitsToUint(r3); o_.v[d + 4u] = floatBitsToUint(r4); o_.v[d + 5u] = floatBitsToUint(r5);
+    o_.v[d + 6u] = floatBitsToUint(r6); o_.v[d + 7u] = floatBitsToUint(r7); o_.v[d + 8u] = floatBitsToUint(r8);
+    o_.v[d + 9u] = floatBitsToUint(r9);
+}

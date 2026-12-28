@@ -129,6 +129,35 @@ typedef struct rsx_be_render_state {
 /* ---- the backend interface ---------------------------------------------- */
 
 #define RSX_BE_HAS_COLOR_SNAPSHOT 1
+/* A draw whose vertices and indices the GPU reads from the RSX's local memory as they lie there, big-endian,
+ * at the game's own offsets (PS3RECOMP_ENG_GEO_INPLACE). By slot of the vertex layout: the NV4097 vertex type
+ * (1..7), the component count, and offset / 4 in bits 0-25 with stride / 4 in bits 26-31. */
+#define RSX_BE_INPLACE_SLOTS 16u
+#define RSX_BE_INPLACE_RANGES 8u
+typedef struct rsx_be_inplace {
+    u32 nslots;
+    u8  type[RSX_BE_INPLACE_SLOTS], size[RSX_BE_INPLACE_SLOTS];
+    u32 addr[RSX_BE_INPLACE_SLOTS];
+    u32 indexed, restart;       /* 16-bit indices; index 0xFFFF starts a new strip */
+    u32 index_offset;           /* in local memory */
+    u32 first, count;           /* first: of an array draw */
+    u32 quads;                  /* count vertices, four a quad, as today's two triangles */
+    /* PS3RECOMP_ENG_GEO_RAW: arrays in main memory are copied as the game's bytes at the draw. raw[slot]: 0 local memory,
+     * n: range n - 1, and addr is then vertex 0's place relative to the range's start, modulo 2^28. */
+    u8  raw[RSX_BE_INPLACE_SLOTS];
+    u32 n_raw, index_raw;       /* index_raw: the indices are range index_raw - 1, from its start */
+    struct { const u8* p; u32 ea, bytes; } range[RSX_BE_INPLACE_RANGES];
+} rsx_be_inplace;
+
+/* The GPU's progress in the game's frame references (rsx_draw_engine.c). */
+void rsx_draw_engine_note_ref(u32 v);
+void rsx_draw_engine_gpu_idle(void);
+u32  rsx_draw_engine_gpu_ref(void);
+u32  rsx_draw_engine_seen_ref(void);
+void rsx_draw_engine_ask_gpu(void);
+void rsx_draw_engine_serve_gpu(void);
+void rsx_draw_engine_set_staged(int on);        /* rsx_be_stage.h: the backend's calls are made on another thread, later */
+
 typedef struct rsx_draw_backend {
     void* user;
 
@@ -294,9 +323,36 @@ typedef struct rsx_draw_backend {
      * keeps every draw on `draw`. */
     int  (*geom_alloc)(void* user, u32 bytes, u32* out_offset, void** out_ptr);
     void (*geom_free)(void* user, u32 offset, u32 bytes);
+    /* Optional, for the log only: requests geom_alloc refused since the last call; of them the smallest one's bytes and
+     * the largest free piece at that moment. Counted only with RSX_VCW_STATS=1 or RSX_VCW_AB. */
+    u32  (*geom_refused)(void* user, u32* smallest, u32* largest_free);
+    /* Optional, for geometry that found no room and asks again (PS3RECOMP_ENG_VC_RETRY). geom_freed: a number that changes
+     * whenever ranges came back to the free space; 0 = asking again is not supported. geom_again: room for vertices and
+     * indices (0 bytes: none) together, both or neither; a refusal is not counted in geom_refused. */
+    u32  (*geom_freed)(void* user);
+    int  (*geom_again)(void* user, u32 vbytes, u32 ibytes, u32* voff, void** vptr, u32* ioff, void** iptr);
     void (*draw_resident)(void* user, rsx_topology topology, u32 vertex_offset,
                           u32 vertex_count, u32 stride, u32 index_offset,
                           u32 index_count);
+    /* Optional geometry read in place (all four or none). inplace_ready: nonzero when local memory is
+     * imported. draw_inplace: with the bound state; list != NULL draws that triangle list of vertex numbers
+     * instead of the game's own strip. check_inplace, right after a draw through `draw`: decodes vertices
+     * ids[0..n) in place and compares them with the converted rows. inplace_report: the counters, a line. */
+    int  (*inplace_ready)(void* user);
+    void (*draw_inplace)(void* user, rsx_topology topology, const rsx_be_inplace* d,
+                         const u32* list, u32 n_list);
+    void (*check_inplace)(void* user, const rsx_be_inplace* d, const void* expected,
+                          u32 stride, const u32* ids, u32 n);
+    void (*inplace_report)(void* user);
+    /* Optional: makes the program a draw_inplace with the bound state would need; and totals: raw bytes copied, draws
+     * compared, mismatches, programs made, the time that took (counter ticks), programs that failed. */
+    int  (*inplace_cold)(void* user);       /* nonzero once for each bound pipeline that has no such program yet */
+    void (*warm_inplace)(void* user, rsx_topology topology, const rsx_be_inplace* d);
+    /* Optional: 1 = draw_inplace of d with `pipeline` can be drawn now. 0 = its program is being made on another thread
+     * (asked for here, the first time): draw this one with `draw`. Unset: draw_inplace makes the program itself, at once. */
+    int  (*inplace_have)(void* user, u32 pipeline, rsx_topology topology, const rsx_be_inplace* d);
+    void (*inplace_counts)(void* user, u64 out[6]);
+    void (*inplace_walk)(void* user, const char* when);     /* the GPU reads the whole imported range, named a megabyte at a time */
 
     /* Optional. 3D textures (SET_TEXTURE_FORMAT dimension 3, CONTROL3 depth):
      * a volume of `depth` slices per level, each slice one upload of decoded
@@ -348,6 +404,10 @@ typedef struct rsx_draw_backend {
      * Returns dst, or 0 when the backend cannot (the engine then takes a new
      * snapshot). */
     u32  (*depth_snapshot_into)(void* user, u32 depth, u32 dst);
+
+    /* Optional (rsx_be_stage.h): calls fn(a, b) in order with the backend's calls, on the thread that makes them. Unset, or
+     * when they are made at once, fn is simply called. */
+    void (*in_order)(void* user, void (*fn)(u64, u64), u64 a, u64 b);
 } rsx_draw_backend;
 
 /* ---- the engine --------------------------------------------------------- */

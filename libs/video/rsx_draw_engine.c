@@ -1651,6 +1651,7 @@ static u64 eng_texture_content_hash(u32 location, u32 offset, u32 span,
  * streamed replacement) changes it at once; a small write between the
  * sampled blocks is left to the full hash, which every texture still gets
  * every ENG_TEXHASH_FULL_EVERY frames. */
+static u32 s_check_mask = 15u;          /* mode 3 of both watches checks one skipped hash in this many + 1 (PS3RECOMP_ENG_CHECK_EVERY) */
 /* PS3RECOMP_ENG_TEX_WATCH=1|2|3 (needs PS3RECOMP_ENG_RANGE_WATCH_SOFT): a cached texture whose bytes
  * the per-frame check found unchanged ENG_TEXW_STABLE frames in a row is put under the software write
  * watch (runtime/memory/vm_swatch.h). Two or more frames later, with the watch unbroken, one full hash
@@ -1887,7 +1888,7 @@ static u32 eng_texture_slot_ix(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
                 if (e->wepoch && !intact) { e->wepoch = 0; e->wtrust = 0; e->wstable = 0; s_texw.broken++; }
                 if (intact && e->wtrust && !e->rewritten && !s_texw_off) {
                     int keep = 1;
-                    if (tw == 2 || (tw == 3 && !(++s_texw.sample & 15u))) {
+                    if (tw == 2 || (tw == 3 && !(++s_texw.sample & s_check_mask))) {
                         int rd = 0;
                         const u64 full = eng_texture_content_hash(location, offset, span, &rd);
                         s_texw.checked++;
@@ -3217,6 +3218,70 @@ static u64 eng_rs_hash(const rsx_be_render_state* rs, u64 seed)
     return m[i].hash;
 }
 
+/* RSX_PIPE_CENSUS=1 (counting only, off when unset): how many draws could have left the pipeline lookup out. A draw counts
+ * as "inputs unchanged" when everything eng_pipeline_get reads for the key is what it was at the draw before, by the change
+ * counters where there are some (they may move for a value that comes back: "same pipeline all the same" is that gap). */
+typedef struct { u32 tex_gen, vp_gen, vp_instrs, fp_size, fp_ctrl, fmt_1fec, prim_0208, vtex, branch, ucp, dbz, aa, sprite, lmask, lstride, rt_fmt, rt_n, fixed; u64 shash; const u8* vp; rsx_be_render_state rs; } eng_pipe_in;
+static void eng_pipe_census(const eng_pipe_in* in, u64 key)
+{
+    static eng_pipe_in last; static u64 last_key, n, same, key_same, cgen_same, all_same, why[8]; static u32 last_cgen;
+    const int tex = in->tex_gen == last.tex_gen, vp = in->vp_gen == last.vp_gen && in->vp == last.vp && in->vp_instrs == last.vp_instrs;
+    const int fp = in->shash == last.shash && in->fp_size == last.fp_size && in->fixed == last.fixed, rs = !memcmp(&in->rs, &last.rs, sizeof in->rs);
+    const int lay = in->lmask == last.lmask && in->lstride == last.lstride;
+    const int reg = in->fp_ctrl == last.fp_ctrl && in->fmt_1fec == last.fmt_1fec && in->prim_0208 == last.prim_0208 && in->vtex == last.vtex && in->branch == last.branch &&
+                    in->ucp == last.ucp && in->dbz == last.dbz && in->aa == last.aa && in->sprite == last.sprite && in->rt_fmt == last.rt_fmt && in->rt_n == last.rt_n;
+    const int ok = tex && vp && fp && rs && lay && reg, ks = key == last_key, cs = g.rsx.constants_gen == last_cgen;
+    n++; same += ok; key_same += ks; cgen_same += cs; all_same += ok && cs;
+    if (ok && !ks) why[7]++;                      /* must stay 0: an input is missing from the list */
+    if (ks && !ok) { why[0] += !tex; why[1] += !vp; why[2] += !fp; why[3] += !rs; why[4] += !lay; why[5] += !reg; }
+    if (!tex && vp && fp && rs && lay && reg) why[6]++;
+    last = *in; last_key = key; last_cgen = g.rsx.constants_gen;
+    if (n == 200000u) {
+        fprintf(stderr, "[pipe census] of %llu draws: inputs unchanged %.1f%%, same pipeline as the draw before %.1f%%, vertex constants unchanged %.1f%%, both unchanged %.1f%%; "
+                "same pipeline but an input moved: textures %.1f%%, vertex program %.1f%%, fragment program %.1f%%, render state %.1f%%, layout %.1f%%, other registers %.1f%%; "
+                "only the textures moved %.1f%%; UNCHANGED BUT ANOTHER PIPELINE %llu\n", (unsigned long long)n, 100.0 * same / n, 100.0 * key_same / n, 100.0 * cgen_same / n, 100.0 * all_same / n,
+                100.0 * why[0] / n, 100.0 * why[1] / n, 100.0 * why[2] / n, 100.0 * why[3] / n, 100.0 * why[4] / n, 100.0 * why[5] / n, 100.0 * why[6] / n, (unsigned long long)why[7]);
+        n = same = key_same = cgen_same = all_same = 0; memset(why, 0, sizeof why);
+    }
+}
+
+/* RSX_PIPE_SKIP=1 (off when unset): a draw whose inputs are those of the draw before keeps that draw's pipeline. The game's
+ * programs are still looked at and the constants inside the fragment program still collected at every draw; left out are the
+ * values taken from the textures, the hashes and the search in the table. =2: decides the same way, then goes the long way
+ * all the same, uses that answer and counts differences. RSX_PIPE_SKIP_AB=<s>: on and off in turns. RSX_PIPE_SKIP_PLANT
+ * (test, with =2): 1 forgets to look at the textures, 2 at the render state, 3 at the fragment program: must be found. */
+static struct {
+    int mode, now, plant; double ab, t0;
+    int have; eng_pipe_in in; u32 handle, tex_used; int fixed; u64 fp_hash, groups;
+    u32 frame; u64 n, skipped, checked, wrong;
+} s_pskip = { .mode = -1 };
+static int eng_pskip_same(const eng_pipe_in* a, const eng_pipe_in* b)
+{
+    return (a->tex_gen == b->tex_gen || s_pskip.plant == 1) && a->vp_gen == b->vp_gen && a->vp == b->vp && a->vp_instrs == b->vp_instrs
+        && ((a->shash == b->shash && a->fp_size == b->fp_size) || s_pskip.plant == 3) && a->fixed == b->fixed
+        && a->fp_ctrl == b->fp_ctrl && a->fmt_1fec == b->fmt_1fec && a->prim_0208 == b->prim_0208 && a->vtex == b->vtex && a->branch == b->branch
+        && a->ucp == b->ucp && a->dbz == b->dbz && a->aa == b->aa && a->sprite == b->sprite && a->lmask == b->lmask && a->lstride == b->lstride
+        && a->rt_fmt == b->rt_fmt && a->rt_n == b->rt_n && (!memcmp(&a->rs, &b->rs, sizeof a->rs) || s_pskip.plant == 2);
+}
+static double eng_now_ms(void);
+static int eng_pskip_on(void)
+{
+    if (s_pskip.mode < 0) {
+        const char* e = getenv("RSX_PIPE_SKIP"); s_pskip.mode = e ? atoi(e) : 0;
+        e = getenv("RSX_PIPE_SKIP_AB"); s_pskip.ab = e ? atof(e) : 0.0;
+        e = getenv("RSX_PIPE_SKIP_PLANT"); s_pskip.plant = e && s_pskip.mode == 2 ? atoi(e) : 0;
+        s_pskip.now = s_pskip.mode != 0;
+        if (s_pskip.mode) fprintf(stderr, "[pipe skip] mode %d%s%s\n", s_pskip.mode, s_pskip.ab > 0.0 ? ", in turns" : "", s_pskip.plant ? ", one input left out on purpose" : "");
+    }
+    if (s_pskip.mode && s_pskip.ab > 0.0 && s_pskip.frame != g.frames) {
+        const double at = eng_now_ms() / 1000.0;
+        s_pskip.frame = g.frames; if (s_pskip.t0 == 0.0) s_pskip.t0 = at;
+        const int on = !((long long)((at - s_pskip.t0) / s_pskip.ab) & 1);
+        if (on != s_pskip.now) { s_pskip.now = on; s_pskip.have = 0; fprintf(stderr, "[pipe-skip-ab] %s\n", on ? "on" : "off"); }
+    }
+    return s_pskip.now;
+}
+
 static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
                             const rsx_be_render_state* rs,
                             rsx_be_format rt_fmt, u32 rt_count, int* out_fixed,
@@ -3247,6 +3312,36 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
     const u32 vp_branch_bits = vp_branch_bits_used ? rsx_dsp_reg(&g.rsx, 0x1FF8u) : 0;
     const u32 ucp = fixed ? 0 : eng_user_clip_key();
     const u32 dbz = fixed ? 0 : s_dbz.unit;   /* eng_depth_bounds_prepare: unit + 1 */
+
+    /* the draw before's answer, if nothing it was made from has moved (RSX_PIPE_SKIP) */
+    eng_pipe_in si; int si_ok = 0, si_hit = 0;
+    if (eng_pskip_on()) {
+        s_pskip.n++;
+        if (fixed || (s_fp_memo_cur >= 0 && s_fp_memo && s_fp_memo[s_fp_memo_cur].size == fp_size && s_fp_memo[s_fp_memo_cur].shash_basis)) {
+            rsx_dsp_surface ss; rsx_dsp_get_surface(&g.rsx, &ss);
+            const u32 sc = !fixed && g.rsx.current_primitive == 1u ? rsx_dsp_reg(&g.rsx, 0x1EE8u) : 0u;
+            memset(&si, 0, sizeof si);
+            si.tex_gen = s_tex_gen; si.vp_gen = g.rsx.vp_gen; si.vp = vp_uc; si.vp_instrs = vp_instrs; si.fp_size = fp_size; si.fixed = (u32)fixed;
+            si.shash = fixed ? 0 : s_fp_memo[s_fp_memo_cur].shash_basis;
+            si.fp_ctrl = fp_ctrl; si.fmt_1fec = rsx_dsp_reg(&g.rsx, 0x1FECu); si.prim_0208 = rsx_dsp_reg(&g.rsx, 0x0208u) & 0x1Fu; si.vtex = vtex_mask; si.branch = vp_branch_bits;
+            si.ucp = ucp; si.dbz = dbz; si.aa = (ss.aa_sx ? ss.aa_sx : 1u) << 8 | (ss.aa_sy ? ss.aa_sy : 1u); si.sprite = (sc & 1u) ? (sc >> 8) & 0xFFu : 0u;
+            si.lmask = layout->mask; si.lstride = layout->stride; si.rt_fmt = (u32)rt_fmt; si.rt_n = rt_count; si.rs = *rs;
+            si_ok = 1;
+            si_hit = s_pskip.have && eng_pskip_same(&si, &s_pskip.in);
+        }
+        if (si_hit) s_pskip.skipped++;
+        if (s_pskip.n == 200000u) {
+            fprintf(stderr, "[pipe skip] of %llu draws: lookup left out %.1f%%; since the start: checked %llu, ANOTHER PIPELINE %llu\n",
+                    (unsigned long long)s_pskip.n, 100.0 * (double)s_pskip.skipped / (double)s_pskip.n, (unsigned long long)s_pskip.checked, (unsigned long long)s_pskip.wrong);
+            s_pskip.n = s_pskip.skipped = 0;
+        }
+        if (si_hit && s_pskip.mode != 2) {
+            g.fp_constants.count = 0;
+            if (!fixed && rsx_fp_collect_constants(fp_uc, fp_size, &g.fp_constants) < 0) return 0;
+            *out_fixed = s_pskip.fixed; *out_tex_used = s_pskip.tex_used; *out_fp_hash = s_pskip.fp_hash; s_pipe_vc_groups = s_pskip.groups;
+            return s_pskip.handle;
+        }
+    }
 
     const u32 sampled_units = fixed ? 0 : eng_fp_texture_units(fp_uc, fp_size);
     eng_pipe_tex pt;
@@ -3335,6 +3430,17 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
     key = eng_rs_hash(rs, key);
     if (g_rsx_rtime_on) { const u64 tk2 = ENG_PTICKS(); s_rtime_key += tk1 - tk0; s_rtime_rsh += tk2 - tk1; }
 
+    { static int census = -1;
+      if (census < 0) { const char* e = getenv("RSX_PIPE_CENSUS"); census = e && *e == '1'; }
+      if (census) {
+          eng_pipe_in in; memset(&in, 0, sizeof in);
+          in.tex_gen = s_tex_gen; in.vp_gen = g.rsx.vp_gen; in.vp = vp_uc; in.vp_instrs = vp_instrs; in.fp_size = fp_size; in.fixed = (u32)fixed;
+          in.shash = fixed ? 0 : (s_fp_memo_cur >= 0 && s_fp_memo && s_fp_memo[s_fp_memo_cur].size == fp_size) ? s_fp_memo[s_fp_memo_cur].shash_basis : rsx_fp_structural_hash(fp_uc, fp_size, 1469598103934665603ull);
+          in.fp_ctrl = fp_ctrl; in.fmt_1fec = rsx_dsp_reg(&g.rsx, 0x1FECu); in.prim_0208 = rsx_dsp_reg(&g.rsx, 0x0208u) & 0x1Fu; in.vtex = vtex_mask; in.branch = vp_branch_bits;
+          in.ucp = ucp; in.dbz = dbz; in.aa = wpos_grid[0] << 8 | wpos_grid[1]; in.sprite = sprite_mask; in.lmask = layout->mask; in.lstride = layout->stride;
+          in.rt_fmt = (u32)rt_fmt; in.rt_n = rt_count; in.rs = *rs;
+          eng_pipe_census(&in, key);
+      } }
     u32 slot = eng_pipeline_slot(key);
     for (; g.pipeline_index[slot]; slot = (slot + 1u) & (ENG_PIPELINE_INDEX - 1u)) {
         const eng_pipeline* p = &g.pipelines[g.pipeline_index[slot] - 1u];
@@ -3343,9 +3449,17 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
             *out_tex_used = p->tex_used;
             *out_fp_hash = p->fp_hash;
             s_pipe_vc_groups = p->vc_groups;
+            if (si_hit) {                       /* RSX_PIPE_SKIP=2: is this what the draw before had? */
+                s_pskip.checked++;
+                if (s_pskip.handle != p->handle || s_pskip.fixed != p->fixed || s_pskip.tex_used != p->tex_used || s_pskip.fp_hash != p->fp_hash || s_pskip.groups != p->vc_groups) s_pskip.wrong++;
+            }
+            if (si_ok) { s_pskip.in = si; s_pskip.handle = p->handle; s_pskip.fixed = p->fixed; s_pskip.tex_used = p->tex_used; s_pskip.fp_hash = p->fp_hash; s_pskip.groups = p->vc_groups; s_pskip.have = 1; }
+            else s_pskip.have = 0;
             return p->handle;
         }
     }
+    if (si_hit) { s_pskip.checked++; s_pskip.wrong++; }      /* a new one, where the draw before's would have been taken */
+    s_pskip.have = 0;
     if (g.n_pipelines >= ENG_MAX_PIPELINES) return 0;
 
     u32 handle = 0;
@@ -3781,6 +3895,9 @@ typedef struct {
      * from there on a hit -- nothing uploaded */
     int geo; u32 vgeo, igeo;
     int valid;   /* in use (a resident entry keeps no host copy: verts is NULL) */
+    u32 used_tick;                      /* the lookup that last used it (s_vcw.tick): which of a set is the oldest */
+    u32 asked;                          /* outside the pool: geom_freed when it last asked for room (PS3RECOMP_ENG_VC_RETRY) */
+    const void *vptr, *iptr;            /* the resident copy as the CPU sees it (PS3RECOMP_ENG_VC_CHECK reads it back) */
 } eng_vc_entry;
 static struct {
     int mode;                 /* 0 off, 1 on, 2 verify */
@@ -3791,6 +3908,100 @@ static struct {
     u32 print_frame;
     u32 sweep_frame;          /* last over-budget sweep (eng_vc_store) */
 } s_vc;
+
+/* PS3RECOMP_ENG_VC_WAYS=1 | 2 | 4 (default 1, the table as it always was): how many places a draw's entry may take.
+ * With one place, two draws whose keys land on the same slot throw each other out every frame and are converted afresh
+ * every frame, although nothing changed. The table keeps its size: place w of a key is its old slot with the top two
+ * index bits varied, so the old slot is always one of the places and both ways of looking work on the same table (that
+ * is what lets RSX_VCW_AB=<seconds> take turns inside one run: "[vcways-ab] on|off").
+ * A full set gives up its least recently used entry. Old entries used to leave the table by being thrown out; with more
+ * places they would stay and fill the memory, so a set drops what nobody drew for PS3RECOMP_ENG_VC_AGE frames
+ * (default 120, as in the over-budget sweep; 0 = never) whenever something is stored in it.
+ * An entry is only ever used when key, index hash and content hash match, exactly as before: the number of places
+ * decides what is found, never what is right.
+ * s_vcw.tag holds 32 bits of each entry's key, the places of a set side by side (one cache line): the entries, 280
+ * bytes each, are touched only when they match.
+ * PS3RECOMP_ENG_VC_CHECK=N: every Nth hit (1: every one) is converted too and compared with the bytes the GPU will read (the resident
+ * copy), and then drawn from there. RSX_VCW_STATS=1: one "[vcways]" line a second (also with RSX_VCW_AB).
+ * PS3RECOMP_ENG_VC_RETRY=<MB> (default 0 = off; needs PS3RECOMP_VK_GEO_PACK=1): an entry that found no room in the pool is
+ * copied to the GPU at every draw for as long as it lives. With this it asks again when it is drawn, but only if the pool
+ * got something back since it last asked, and at most <MB> move in a frame (one larger entry may move alone). The frame
+ * it moves in copies no more than before: into the pool once instead of into the ring. Same bytes, other place; with
+ * PS3RECOMP_ENG_VC_CHECK every move is converted afresh and compared. RSX_VCW_RETRY_AB=<s>: in turns, "[vcretry-ab] on|off"
+ * (what moved in stays in during "off"). */
+#define ENG_VC_WAY_SHIFT 12u                         /* ENG_VC_SLOTS / 4 sets */
+#define ENG_VC_SET_MASK  ((1u << ENG_VC_WAY_SHIFT) - 1u)
+static struct {
+    int max, now;             /* places asked for, places in this turn */
+    int check, stats, ab, turn;
+    u32 age, tick;
+    u32* tag;                 /* [set * 4 + place], 0 = free; NULL with one place and no turns */
+    int why;                  /* the last lookup: 0 hit, 1 not held, 2 other index bytes, 3 other vertex bytes */
+    long long sec; u32 frame0;
+    u32 live;                 /* entries in use */
+    int retry, retry_ab, retry_turn; u32 retry_max;           /* asking again: on in this turn; seconds a turn; bytes a frame */
+    u32 mv_frame, mv_tick; u64 mv_bytes;                      /* the frame bytes were last moved in and how many; the lookup that moved last */
+    u64 moved, moved_bytes, moved_most, asked, noroom, limited;     /* a second: for the line */
+    u32 out; u64 out_bytes;   /* of them outside the pool: held in ordinary memory, copied to the GPU at every draw */
+    u64 keyed, conv[4], conv_verts, pushed, aged, twins, copied, copied_bytes, nopool, checked;
+} s_vcw = { .max = 1, .now = 1, .turn = -1 };
+static u32 eng_vcw_tag(u64 k1) { const u32 t = (u32)k1; return t ? t : 1u; }
+static u32 eng_vcw_pos(u32 i) { return (i & ENG_VC_SET_MASK) * 4u + (i >> ENG_VC_WAY_SHIFT); }
+
+/* RSX_VCW_BACK=1 (a counter, changes nothing): what the age limit costs. Every entry it drops is remembered (key, content, last use,
+ * bytes). When the draw comes back, the frames since its last use go into a histogram, split into "same bytes as then" (a longer limit
+ * would have saved the conversion) and "other bytes" (it would not). Once a second also: the bytes a limit of 300, 600, 1800 frames
+ * or none would be holding on top (an upper bound: with more entries a set can run full and give up its oldest). */
+#define ENG_VCB_N 131072u                            /* remembered at once; a full table stops remembering and says so */
+#define ENG_VCB_H 7u
+static const u32 s_vcb_lim[ENG_VCB_H] = { 180u, 300u, 600u, 1200u, 1800u, 3600u, 0xFFFFFFFFu };
+typedef struct { u64 k1, k2, content; u32 used, bytes, next; } eng_vcb_t;
+static struct { int on; u32 *head, freel, live; eng_vcb_t* g; u64 dropped, dropped_bytes, same[ENG_VCB_H], other[ENG_VCB_H], full; } s_vcb;
+static void eng_vcb_init(void)
+{
+    s_vcb.head = (u32*)calloc(ENG_VCB_N, sizeof *s_vcb.head);
+    s_vcb.g = (eng_vcb_t*)calloc(ENG_VCB_N, sizeof *s_vcb.g);
+    if (!s_vcb.head || !s_vcb.g) return;
+    for (u32 i = 1; i < ENG_VCB_N; i++) s_vcb.g[i].next = i + 1u < ENG_VCB_N ? i + 1u : 0u;      /* 0 = end; place 0 is never used */
+    s_vcb.freel = 1; s_vcb.on = 1;
+}
+static void eng_vcb_drop(u64 k1, u64 k2, u64 content, u32 used, u64 bytes)
+{
+    s_vcb.dropped++; s_vcb.dropped_bytes += bytes;
+    const u32 i = s_vcb.freel; u32* h = &s_vcb.head[(u32)(k1 >> 40) & (ENG_VCB_N - 1u)];
+    if (!i) { s_vcb.full++; return; }
+    s_vcb.freel = s_vcb.g[i].next;
+    s_vcb.g[i] = (eng_vcb_t){ .k1 = k1, .k2 = k2, .content = content, .used = used, .bytes = (u32)bytes, .next = *h };
+    *h = i; s_vcb.live++;
+}
+static void eng_vcb_back(u64 k1, u64 k2, u64 content, u32 frame)
+{
+    for (u32* l = &s_vcb.head[(u32)(k1 >> 40) & (ENG_VCB_N - 1u)]; *l; l = &s_vcb.g[*l].next) {
+        const u32 i = *l; eng_vcb_t* b = &s_vcb.g[i];
+        if (b->k1 != k1) continue;
+        u32 c = 0; while (c + 1u < ENG_VCB_H && frame - b->used > s_vcb_lim[c]) c++;
+        if (b->k2 == k2 && b->content == content) s_vcb.same[c]++; else s_vcb.other[c]++;
+        *l = b->next; b->next = s_vcb.freel; s_vcb.freel = i; s_vcb.live--;
+        return;
+    }
+}
+static void eng_vcb_line(u32 frame, u32 frames)
+{
+    double mb[4] = { 0, 0, 0, 0 }; u32 n[4] = { 0, 0, 0, 0 }; const u32 lim[4] = { 300u, 600u, 1800u, 0xFFFFFFFFu };
+    for (u32 h = 0; h < ENG_VCB_N; h++)
+        for (u32 i = s_vcb.head[h]; i; i = s_vcb.g[i].next)
+            for (u32 k = 0; k < 4u; k++) if (frame - s_vcb.g[i].used <= lim[k]) { mb[k] += s_vcb.g[i].bytes / 1048576.0; n[k]++; }
+    fprintf(stderr, "[vcways-back] %u frames: dropped %llu (%.1f MB); came back after up to 180/300/600/1200/1800/3600/more frames, same bytes "
+                    "%llu/%llu/%llu/%llu/%llu/%llu/%llu, other bytes %llu/%llu/%llu/%llu/%llu/%llu/%llu; a limit of 300/600/1800/none would hold on top "
+                    "%u/%u/%u/%u entries %.0f/%.0f/%.0f/%.0f MB; not remembered %llu\n", frames, (unsigned long long)s_vcb.dropped, (double)s_vcb.dropped_bytes / 1048576.0,
+            (unsigned long long)s_vcb.same[0], (unsigned long long)s_vcb.same[1], (unsigned long long)s_vcb.same[2], (unsigned long long)s_vcb.same[3],
+            (unsigned long long)s_vcb.same[4], (unsigned long long)s_vcb.same[5], (unsigned long long)s_vcb.same[6],
+            (unsigned long long)s_vcb.other[0], (unsigned long long)s_vcb.other[1], (unsigned long long)s_vcb.other[2], (unsigned long long)s_vcb.other[3],
+            (unsigned long long)s_vcb.other[4], (unsigned long long)s_vcb.other[5], (unsigned long long)s_vcb.other[6],
+            n[0], n[1], n[2], n[3], mb[0], mb[1], mb[2], mb[3], (unsigned long long)s_vcb.full);
+    s_vcb.dropped = s_vcb.dropped_bytes = s_vcb.full = 0;
+    memset(s_vcb.same, 0, sizeof s_vcb.same); memset(s_vcb.other, 0, sizeof s_vcb.other);
+}
 
 /* 64-bit content hash in four independent multiply lanes: the CPU runs the
  * lanes' multiplies in parallel, ~4x the bytes per cycle of one chain. Every
@@ -3935,6 +4146,33 @@ static void eng_rfix_tick(void)
         if (w & 1) fprintf(stderr, "[rfix] off\n");
         else fprintf(stderr, "[rfix] on (%u slots)\n", slots);
     }
+}
+
+/* Two cuts that change nothing on screen, each with its own turns (flight 218):
+ * PS3RECOMP_ENG_VC_AHEAD=1: while a draw is looked up, the cache entry and the range slots of the draw that followed it last time are
+ *   fetched into the cache (s_vc_succ below). Only a hint to the CPU: a wrong guess costs one fetch.
+ * PS3RECOMP_ENG_CHECK_EVERY=<16..65536, a power of two>: how many skipped hashes of the write watch (geometry and textures, their mode 3)
+ *   go by between two that are checked against the bytes; default 16.
+ * .._AHEAD_AB=<secs>, .._CHECK_EVERY_AB=<secs>: that one off and on in turns ("[vc-ahead] on|off", "[check-every] <n>"). With 5 and 10
+ *   seconds every combination comes round in 20 s. */
+static int s_vc_ahead;
+static void eng_rcuts_tick(void)
+{
+    static int ab_a = -1, ab_c, want_a, last_a = -1, last_c = -1;
+    static u32 want_c;
+    if (ab_a < 0) {
+        const char* e = getenv("PS3RECOMP_ENG_VC_AHEAD_AB"); ab_a = e ? atoi(e) : 0; if (ab_a < 0) ab_a = 0;
+        e = getenv("PS3RECOMP_ENG_CHECK_EVERY_AB"); ab_c = e ? atoi(e) : 0; if (ab_c < 0) ab_c = 0;
+        e = getenv("PS3RECOMP_ENG_VC_AHEAD"); want_a = (e && *e == '1') || ab_a;
+        e = getenv("PS3RECOMP_ENG_CHECK_EVERY"); want_c = e ? (u32)strtoul(e, NULL, 10) : ab_c ? 256u : 16u;
+        if (want_c < 16u || want_c > 65536u || (want_c & (want_c - 1u))) want_c = 16u;
+        s_vc_ahead = want_a; s_check_mask = want_c - 1u;
+        if (want_a || want_c != 16u) fprintf(stderr, "[rcuts] next draw's cache entry ahead: %d (turns of %d s), watch checks 1 in %u (turns of %d s)\n", want_a, ab_a, want_c, ab_c);
+    }
+    if (!ab_a && !ab_c) return;
+    const long long now = (long long)time(NULL);
+    if (ab_a) { const int w = (int)((now / ab_a) & 1); if (w != last_a) { last_a = w; s_vc_ahead = w; fprintf(stderr, "[vc-ahead] %s\n", w ? "on" : "off"); } }
+    if (ab_c) { const int w = (int)((now / ab_c) & 1); if (w != last_c) { last_c = w; s_check_mask = w ? want_c - 1u : 15u; fprintf(stderr, "[check-every] %u\n", s_check_mask + 1u); } }
 }
 
 static void eng_plain_frame(void);      /* RSX_PLAIN_RUN / RSX_UPLOAD_ROWS, below */
@@ -4228,6 +4466,8 @@ static u64 eng_vc_hash_t(u64 seed, const u8* p, u64 n)
     s_rtime_hash += ENG_TICKS() - t0;
     return h;
 }
+static u32 s_memo_last;                 /* the slot the last lookup used (PS3RECOMP_ENG_VC_AHEAD) */
+static u32 s_memo_index;                /* and the one of this draw's index bytes, + 1 */
 static u64 eng_vc_range_hash_do(u32 loc, u32 off, u32 bytes, const u8* p)
 {
     static int on = -1;
@@ -4237,6 +4477,7 @@ static u64 eng_vc_range_hash_do(u32 loc, u32 off, u32 bytes, const u8* p)
     u64 x = key ^ ((u64)bytes * 0x9E3779B97F4A7C15ull);
     x ^= x >> 29; x *= 0xBF58476D1CE4E5B9ull; x ^= x >> 32;
     const u32 slot = (u32)x & s_memo_mask;
+    s_memo_last = slot;
     const unsigned ep = g_rsx_sync_epoch;
     const int rst = eng_rstats_on();
     if (rst) s_rst.asked += bytes;
@@ -4260,7 +4501,7 @@ static u64 eng_vc_range_hash_do(u32 loc, u32 off, u32 bytes, const u8* p)
                        eng_rw_clean((u32)gofs, bytes, s_range_memo[slot].wepoch);
     const int clean = intact && (!s_rw.soft || s_range_memo[slot].wframe == ENG_RW_TRUSTED);
     if (clean && !rw_off) {
-        if (rw == 2 || (rw == 3 && !(++s_rw.sample & 15u))) {
+        if (rw == 2 || (rw == 3 && !(++s_rw.sample & s_check_mask))) {
             u64 h2 = eng_vc_hash_t(0x8C3B2F1D5E6A7B9Full, p, bytes);
             if (!h2) h2 = 1;
             s_rw.checked++;
@@ -4370,6 +4611,35 @@ static int eng_vc_mode(void)
             s_vc.e = (eng_vc_entry*)calloc(ENG_VC_SLOTS, sizeof *s_vc.e);
             if (!s_vc.e) s_vc.mode = 0;
         }
+        if (s_vc.mode) {
+            const char* w = getenv("PS3RECOMP_ENG_VC_WAYS"); const int n = w ? atoi(w) : 1;
+            const char* ab = getenv("RSX_VCW_AB"); const char* st = getenv("RSX_VCW_STATS");
+            const char* ck = getenv("PS3RECOMP_ENG_VC_CHECK"); const char* ag = getenv("PS3RECOMP_ENG_VC_AGE");
+            s_vcw.max = n >= 4 ? 4 : n >= 2 ? 2 : 1;
+            s_vcw.check = s_vc.mode == 1 && ck ? atoi(ck) : 0;
+            if (s_vcw.check < 0) s_vcw.check = 0;
+            s_vcw.age = ag ? (u32)atoi(ag) : 120u;
+            if (s_vcw.max > 1) {
+                s_vcw.tag = (u32*)calloc(ENG_VC_SLOTS, sizeof *s_vcw.tag);
+                if (!s_vcw.tag) s_vcw.max = 1;
+            }
+            {
+                const char* rt = getenv("PS3RECOMP_ENG_VC_RETRY"); const char* ra = getenv("RSX_VCW_RETRY_AB"); const char* rs = getenv("PS3RECOMP_ENG_VCACHE_RESIDENT");
+                const double mb = rt && s_vc.mode == 1 && !(rs && *rs == '0') ? atof(rt) : 0.0;
+                s_vcw.retry_max = mb > 0.0 ? (u32)((mb > 1024.0 ? 1024.0 : mb) * 1048576.0) : 0u;
+                s_vcw.retry = s_vcw.retry_max != 0u;
+                s_vcw.retry_ab = s_vcw.retry && ra && atoi(ra) > 0 ? atoi(ra) : 0; s_vcw.retry_turn = -1;
+                if (s_vcw.retry) fprintf(stderr, "[vcretry] entries outside the pool ask again, at most %.1f MB move in a frame%s\n", s_vcw.retry_max / 1048576.0, s_vcw.retry_ab ? ", in turns" : "");
+            }
+            s_vcw.now = s_vcw.max;
+            s_vcw.ab = s_vcw.max > 1 && ab && atoi(ab) > 0 ? atoi(ab) : 0;
+            s_vcw.stats = s_vcw.ab || s_vcw.retry_ab || (st && *st == '1');
+            { const char* bk = getenv("RSX_VCW_BACK"); if (bk && *bk == '1' && s_vcw.max > 1 && s_vcw.stats) eng_vcb_init(); }
+            if (s_vcw.max > 1 || s_vcw.check || s_vcw.stats)
+                fprintf(stderr, "[vcways] %d place%s a slot%s, entries nobody drew for %u frames are dropped%s\n", s_vcw.max,
+                        s_vcw.max > 1 ? "s" : "", s_vcw.ab ? ", in turns with one place" : "", s_vcw.max > 1 ? s_vcw.age : 0u,
+                        s_vcw.check == 1 ? "; every hit is checked against the bytes the GPU reads" : s_vcw.check ? "; one hit in N is checked against the bytes the GPU reads" : "");
+        }
     }
     return s_vc.mode;
 }
@@ -4422,6 +4692,7 @@ static ENG_NOINLINE int eng_vc_key(const rsx_vertex_layout_plan* layout, u32 pri
             const u8* run = eng_fetch_ptr(NULL, ia_loc, (u32)start, (u32)bytes);
             if (!run) return 0;
             b = eng_vc_mix(b, eng_vc_range_hash(ia_loc, (u32)start, (u32)bytes, run));
+            s_memo_index = s_memo_last + 1u;
             s_vc.hashed_idx += bytes;
         }
     }
@@ -4435,20 +4706,106 @@ static eng_vc_entry* eng_vc_slot(u64 k1)
     return &s_vc.e[(u32)(k1 >> 40) & (ENG_VC_SLOTS - 1u)];
 }
 
+/* The entry that holds this key in any of its places, the old slot first; NULL = none. */
+static eng_vc_entry* eng_vc_held(u64 k1)
+{
+    const u32 home = (u32)(k1 >> 40) & (ENG_VC_SLOTS - 1u), want = eng_vcw_tag(k1);
+    for (u32 w = 0; w < (u32)s_vcw.now; w++) {
+        const u32 i = home ^ (w << ENG_VC_WAY_SHIFT);
+        if (s_vcw.tag[eng_vcw_pos(i)] == want && s_vc.e[i].valid && s_vc.e[i].key == k1) return &s_vc.e[i];
+    }
+    return NULL;
+}
+
 /* The entry for this key whose recorded ranges still hold the same bytes. */
+/* PS3RECOMP_ENG_VC_AHEAD: for each entry, the entry looked up after it last time and the range slots that one used. The frames of a scene
+ * draw much the same things in much the same order. A mesh is drawn in several passes, with another draw after it in each, so what follows is
+ * remembered per pair (the entry before, this entry): by the entry alone only 42% of the guesses were right. Indices only, so a stale one can
+ * at worst fetch a line nobody needs. */
+#if defined(__GNUC__) || defined(__clang__)
+#  define ENG_PREFETCH(p) __builtin_prefetch((p), 0, 3)
+#else
+#  define ENG_PREFETCH(p) ((void)0)
+#endif
+#define ENG_VC_SUCC_R 6u
+typedef struct { u32 next; u32 n; u32 r[ENG_VC_SUCC_R]; } eng_vc_succ;      /* next: entry index + 1, 0 = none yet */
+static eng_vc_succ s_vc_succ[ENG_VC_SLOTS];
+static u32 s_vc_prev;                   /* the entry looked up before this one, + 1 */
+static u32 s_vc_pair;                   /* where the pair ending in it keeps what follows, + 1 */
+static u32 s_vc_guess, s_vc_guessed, s_vc_looked;
+static u32 eng_vc_pair(u32 before, u32 me) { return (before * 0x9E3779B1u ^ me * 0x85EBCA6Bu) >> 7 & (ENG_VC_SLOTS - 1u); }
+static void eng_vc_ahead(u32 me)
+{
+    const eng_vc_succ* s = &s_vc_succ[eng_vc_pair(s_vc_prev, me)];
+    s_vc_looked++; s_vc_guessed += s_vc_guess == me + 1u;
+    s_vc_guess = s->next;
+    if (!s->next) return;
+    const char* n = (const char*)&s_vc.e[s->next - 1u];
+    ENG_PREFETCH(n); ENG_PREFETCH(n + 64); ENG_PREFETCH(n + sizeof(eng_vc_entry) - 48);
+    ENG_PREFETCH(&s_vc_succ[eng_vc_pair(me + 1u, s->next - 1u)]);
+    for (u32 i = 0; i < s->n; i++) {
+        const char* m = (const char*)&s_range_memo[s->r[i] & (ENG_RANGE_MEMO - 1u)];
+        ENG_PREFETCH(m); ENG_PREFETCH(m + sizeof s_range_memo[0] - 1);      /* 48 bytes: may lie across two lines */
+    }
+}
+static void eng_vc_learn(u32 me, const u32* r, u32 n)
+{
+    if (s_vc_pair) {
+        eng_vc_succ* s = &s_vc_succ[s_vc_pair - 1u];
+        int same = s->next == me + 1u && s->n == n;
+        for (u32 i = 0; same && i < n; i++) same = s->r[i] == r[i];
+        if (!same) { s->next = me + 1u; s->n = n; for (u32 i = 0; i < n; i++) s->r[i] = r[i]; }
+    }
+    s_vc_pair = eng_vc_pair(s_vc_prev, me) + 1u;
+    s_vc_prev = me + 1u;
+}
+/* A hit outside the pool: does it fit now? */
+static ENG_NOINLINE void eng_vc_retry(eng_vc_entry* e)
+{
+    const u32 freed = g.be->geom_freed && g.be->geom_again && g.be->draw_resident ? g.be->geom_freed(g.be->user) : 0u;
+    if (!freed || freed == e->asked || !e->vbytes || !e->verts) return;
+    const u32 ib = e->indexed ? e->n_draw * 4u : 0u; const u64 need = (u64)e->vbytes + ib;
+    if (ib && !e->indices) return;
+    if (s_vcw.mv_frame != g.frames) { s_vcw.mv_frame = g.frames; s_vcw.mv_bytes = 0; }
+    if (s_vcw.mv_bytes && s_vcw.mv_bytes + need > s_vcw.retry_max) { s_vcw.limited++; return; }      /* not asked: a later draw does */
+    e->asked = freed; s_vcw.asked++;
+    void* vp = NULL; void* ip = NULL; u32 vo = 0, io = 0;
+    if (g.be->geom_again(g.be->user, e->vbytes, ib, &vo, &vp, &io, &ip)) { s_vcw.noroom++; return; }
+    memcpy(vp, e->verts, e->vbytes);
+    if (ib) memcpy(ip, e->indices, ib);
+    free(e->verts); free(e->indices);
+    e->verts = NULL; e->indices = NULL;
+    e->geo = 1; e->vgeo = vo; e->igeo = io; e->vptr = vp; e->iptr = ip;
+    s_vcw.out--; s_vcw.out_bytes -= need;
+    s_vcw.mv_tick = s_vcw.tick; s_vcw.mv_bytes += need;
+    s_vcw.moved++; s_vcw.moved_bytes += need;
+    if (s_vcw.mv_bytes > s_vcw.moved_most) s_vcw.moved_most = s_vcw.mv_bytes;
+}
 static ENG_NOINLINE eng_vc_entry* eng_vc_find(u64 k1, u64 k2)
 {
-    eng_vc_entry* e = eng_vc_slot(k1);
-    if (e->key != k1 || e->key2 != k2 || !e->valid) return NULL;
+    eng_vc_entry* e = s_vcw.now > 1 ? eng_vc_held(k1) : eng_vc_slot(k1);
+    const int ahead = s_vc_ahead;
+    const u32 me = e ? (u32)(e - s_vc.e) : (u32)(k1 >> 40) & (ENG_VC_SLOTS - 1u);      /* not held: the key's own slot, as with one place */
+    u32 ar[ENG_VC_SUCC_R], an = 0;
+    if (ahead) { eng_vc_ahead(me); if (s_memo_index) ar[an++] = s_memo_index - 1u; }
+    s_memo_index = 0;
+    s_vcw.keyed++; s_vcw.tick++;
+    if (!e || !e->valid || e->key != k1) { s_vcw.why = 1; return NULL; }
+    if (e->key2 != k2) { s_vcw.why = 2; return NULL; }
+    s_vcw.why = 3;
     u64 h = 0x452821E638D01377ull;
     for (u32 i = 0; i < e->n_ranges; i++) {
         const u8* p = eng_fetch_ptr(NULL, e->r[i].loc, e->r[i].off, e->r[i].bytes);
         if (!p) return NULL;
         h = eng_vc_mix(h, eng_vc_range_hash(e->r[i].loc, e->r[i].off, e->r[i].bytes, p));
         s_vc.hashed_vtx += e->r[i].bytes;
+        if (an < ENG_VC_SUCC_R) ar[an++] = s_memo_last;
     }
+    if (ahead) eng_vc_learn(me, ar, an);
     if (h != e->content) { s_vc.stale++; return NULL; }
-    e->used_frame = g.frames;
+    s_vcw.why = 0;
+    e->used_frame = g.frames; e->used_tick = s_vcw.tick;
+    if (!e->geo && s_vcw.retry) eng_vc_retry(e);
     return e;
 }
 
@@ -4467,7 +4824,33 @@ static void eng_vc_free(eng_vc_entry* e)
     const u64 had = (u64)e->vbytes + (u64)(e->indexed ? e->n_draw : 0u) * 4u;
     s_vc.bytes = s_vc.bytes >= had ? s_vc.bytes - had : 0u;
     free(e->verts); free(e->indices);
+    if (e->valid) { s_vcw.live--; if (!e->geo) { s_vcw.out--; s_vcw.out_bytes -= had; } }
+    if (s_vcw.tag) s_vcw.tag[eng_vcw_pos((u32)(e - s_vc.e))] = 0;
     memset(e, 0, sizeof *e);
+}
+
+/* Where a new entry for this key goes. The entry it replaces (same key, other bytes) comes first: a key is never held
+ * twice. Then a free place, then the least recently used one. */
+static eng_vc_entry* eng_vc_place(u64 k1)
+{
+    const u32 home = (u32)(k1 >> 40) & (ENG_VC_SLOTS - 1u), want = eng_vcw_tag(k1);
+    eng_vc_entry *same = NULL, *empty = NULL, *oldest = NULL;
+    for (u32 w = 0; w < (u32)s_vcw.max; w++) {
+        const u32 i = home ^ (w << ENG_VC_WAY_SHIFT);
+        eng_vc_entry* e = &s_vc.e[i];
+        if (s_vcw.tag[eng_vcw_pos(i)] == want && e->key == k1 && e->valid) {
+            /* a turn with one place stores at the old slot: the copy another turn left elsewhere goes */
+            if (same || (s_vcw.now <= 1 && w)) { eng_vc_free(e); s_vcw.twins++; }
+            else { same = e; continue; }
+        } else if (s_vcw.now > 1 && s_vcw.tag[eng_vcw_pos(i)] && s_vcw.age && e->used_frame + s_vcw.age < g.frames) {
+            if (s_vcb.on) eng_vcb_drop(e->key, e->key2, e->content, e->used_frame, (u64)e->vbytes + (u64)(e->indexed ? e->n_draw : 0u) * 4u);
+            eng_vc_free(e); s_vcw.aged++;
+        }
+        if (!e->valid) { if (!empty) empty = e; }
+        else if (!oldest || (s32)(e->used_tick - oldest->used_tick) < 0) oldest = e;
+    }
+    if (s_vcw.now <= 1) return &s_vc.e[home];
+    return same ? same : empty ? empty : oldest;
 }
 
 /* After a conversion: store it, with the ranges it read (dc.fetch_plan). */
@@ -4497,8 +4880,13 @@ static void eng_vc_store(u64 k1, u64 k2, const rsx_vertex_layout_plan* layout,
     }
     const u32 vbytes = n_verts * layout->stride;
     const u64 need = (u64)vbytes + (u64)(indexed ? n_draw : 0) * 4u;
-    eng_vc_entry* e = eng_vc_slot(k1);
-    if (e->valid) eng_vc_free(e);
+    eng_vc_entry* e = s_vcw.tag ? eng_vc_place(k1) : eng_vc_slot(k1);
+    s_vcw.conv[s_vcw.why & 3]++; s_vcw.conv_verts += n_verts;
+    if (s_vcb.on) eng_vcb_back(k1, k2, h, g.frames);
+    if (e->valid) {
+        if (e->key != k1 && e->used_frame + 2u >= g.frames) s_vcw.pushed++;     /* thrown out although it is being drawn */
+        eng_vc_free(e);
+    }
     if (s_vc.bytes + need > s_vc.budget) {
         /* Over budget: drop everything not used in the last 120 frames --
          * at most once every 30 frames. A cache full of entries in use would
@@ -4510,7 +4898,7 @@ static void eng_vc_store(u64 k1, u64 k2, const rsx_vertex_layout_plan* layout,
             if (s_vc.e[i].valid && s_vc.e[i].used_frame + 120u < g.frames) eng_vc_free(&s_vc.e[i]);
         if (s_vc.bytes + need > s_vc.budget) return;
     }
-    tmp.key = k1; tmp.key2 = k2; tmp.content = h; tmp.used_frame = g.frames;
+    tmp.key = k1; tmp.key2 = k2; tmp.content = h; tmp.used_frame = g.frames; tmp.used_tick = s_vcw.tick;
     tmp.vbytes = vbytes; tmp.n_verts = n_verts; tmp.n_draw = n_draw; tmp.indexed = indexed;
     /* PS3RECOMP_ENG_VCACHE_RESIDENT=0: keep hits on the copying path */
     static int resident = -1;
@@ -4528,9 +4916,10 @@ static void eng_vc_store(u64 k1, u64 k2, const rsx_vertex_layout_plan* layout,
             if (ok) {
                 memcpy(vp, verts, vbytes);
                 if (ip) memcpy(ip, indices, (size_t)n_draw * 4u);
-                tmp.geo = 1;
+                tmp.geo = 1; tmp.vptr = vp; tmp.iptr = ip;
             }
         }
+        if (!tmp.geo) { s_vcw.nopool++; if (s_vcw.retry_max && g.be->geom_freed) tmp.asked = g.be->geom_freed(g.be->user); }
     }
     /* A resident entry is drawn from the backend's copy: the host copy is
      * only read by verify mode (2) and by entries that are not resident.
@@ -4556,7 +4945,72 @@ static void eng_vc_store(u64 k1, u64 k2, const rsx_vertex_layout_plan* layout,
     }
     tmp.valid = 1;
     *e = tmp;
+    s_vcw.live++;
+    if (!tmp.geo) { s_vcw.out++; s_vcw.out_bytes += need; }
+    if (s_vcw.tag) s_vcw.tag[eng_vcw_pos((u32)(e - s_vc.e))] = eng_vcw_tag(k1);
     s_vc.bytes += need;
+}
+
+/* The conversion just made against everything an entry holds: the host copy, and the resident copy the GPU reads. */
+static int eng_vc_same(const eng_vc_entry* e, const u8* verts, u32 n_verts, u32 stride, const u32* indices, u32 n_draw, int indexed)
+{
+    if (e->indexed != indexed || e->n_draw != n_draw || e->n_verts != n_verts || e->vbytes != n_verts * stride) return 0;
+    const size_t ib = indexed ? (size_t)n_draw * 4u : 0u;
+    if (e->verts && (memcmp(e->verts, verts, e->vbytes) || (ib && memcmp(e->indices, indices, ib)))) return 0;
+    if (e->geo && (memcmp(e->vptr, verts, e->vbytes) || (ib && memcmp(e->iptr, indices, ib)))) return 0;
+    return 1;
+}
+
+/* Turns set by somebody else's clock (HS_PN_PAIR, port/ext/hs_pn.cpp): 1 = all places, 0 = one place, -1 = nobody's: RSX_VCW_AB or steady. */
+volatile int rsx_eng_vcw_want = -1;
+/* what the render thread draws with now: 1 all places, 0 one place, -1 this program runs with one place only */
+volatile int rsx_eng_vcw_is = -1;
+
+/* Once a frame: RSX_VCW_AB's turns and the line a second. */
+static void eng_vcw_frame(void)
+{
+    if (s_vcw.max > 1) {
+        const int want = rsx_eng_vcw_want;
+        if (want >= 0) s_vcw.now = want ? s_vcw.max : 1;
+        rsx_eng_vcw_is = s_vcw.now > 1;
+    }
+    if (!s_vcw.stats && !s_vcw.ab) return;
+    const long long now = (long long)time(NULL);
+    if (now == s_vcw.sec) return;
+    const u32 frames = g.frames - s_vcw.frame0;
+    if (s_vcw.sec && frames) {
+        const double f = (double)frames;
+        u32 no_min = 0, no_free = 0; const u32 no = g.be->geom_refused ? g.be->geom_refused(g.be->user, &no_min, &no_free) : 0u;
+        fprintf(stderr, "[vcways] %d: %u frames; per frame %.0f draws, converted %.1f (%.0f vertices): vertices changed %.1f, indices changed %.1f, "
+                        "not held %.1f; pushed out while in use %.1f, aged out %.1f, twins %.1f; hits copied to the GPU again %.1f (%.0f KB), "
+                        "no room in the pool %.1f; held %u entries %.0f MB; checked %.0f, MISMATCHES %llu; "
+                        "outside the pool %u entries %.1f MB, copied to the GPU %.1f a frame, %.2f MB a frame; pool refused %u this second, the smallest %u KB with %u KB the largest free piece; "
+                        "asking again %s: moved into the pool %.1f a frame, %.2f MB a frame, %.1f MB at most in one frame; asked %.1f a frame, no room %.1f, put off by the limit %.1f\n",
+                s_vcw.now, frames, (double)s_vcw.keyed / f, (double)(s_vcw.conv[1] + s_vcw.conv[2] + s_vcw.conv[3]) / f,
+                (double)s_vcw.conv_verts / f, (double)s_vcw.conv[3] / f, (double)s_vcw.conv[2] / f, (double)s_vcw.conv[1] / f,
+                (double)s_vcw.pushed / f, (double)s_vcw.aged / f, (double)s_vcw.twins / f, (double)s_vcw.copied / f,
+                (double)s_vcw.copied_bytes / f / 1024.0, (double)s_vcw.nopool / f, s_vcw.live, (double)s_vc.bytes / 1048576.0,
+                (double)s_vcw.checked / f, (unsigned long long)s_vc.mism,
+                s_vcw.out, (double)s_vcw.out_bytes / 1048576.0, (double)s_vcw.copied / f, (double)s_vcw.copied_bytes / f / 1048576.0, no, no_min >> 10, no_free >> 10,
+                s_vcw.retry ? "on" : "off", (double)s_vcw.moved / f, (double)s_vcw.moved_bytes / f / 1048576.0, (double)s_vcw.moved_most / 1048576.0,
+                (double)s_vcw.asked / f, (double)s_vcw.noroom / f, (double)s_vcw.limited / f);
+        if (s_vcb.on) eng_vcb_line(g.frames, frames);
+    }
+    s_vcw.sec = now; s_vcw.frame0 = g.frames;
+    s_vcw.keyed = s_vcw.conv[0] = s_vcw.conv[1] = s_vcw.conv[2] = s_vcw.conv[3] = s_vcw.conv_verts = s_vcw.pushed = 0;
+    s_vcw.aged = s_vcw.twins = s_vcw.copied = s_vcw.copied_bytes = s_vcw.nopool = s_vcw.checked = 0;
+    s_vcw.moved = s_vcw.moved_bytes = s_vcw.moved_most = s_vcw.asked = s_vcw.noroom = s_vcw.limited = 0;
+    if (s_vcw.retry_ab) {
+        const int off = (int)((now / s_vcw.retry_ab) & 1);
+        if (off != s_vcw.retry_turn) { s_vcw.retry_turn = off; s_vcw.retry = !off; fprintf(stderr, "[vcretry-ab] %s\n", off ? "off" : "on"); }
+    }
+    if (s_vcw.ab && rsx_eng_vcw_want < 0) {
+        const int off = (int)((now / s_vcw.ab) & 1);
+        if (off != s_vcw.turn) {
+            s_vcw.turn = off; s_vcw.now = off ? 1 : s_vcw.max;
+            fprintf(stderr, "[vcways-ab] %s\n", off ? "off" : "on");
+        }
+    }
 }
 
 static void eng_vc_report(void)
@@ -4568,6 +5022,8 @@ static void eng_vc_report(void)
             n ? (double)s_vc.hashed_idx / (double)n : 0.0,
             n ? (double)s_vc.hashed_vtx / (double)n : 0.0);
     s_vc.hashed_idx = s_vc.hashed_vtx = 0;
+    if (s_vc_looked) fprintf(stderr, "[vc-ahead] %u lookups, %.1f%% of them the draw that was guessed\n", s_vc_looked, 100.0 * s_vc_guessed / s_vc_looked);
+    s_vc_looked = s_vc_guessed = 0;
     if (eng_rstats_on()) {
         const double f = 600.0, kb = 1024.0;
         const unsigned ep = g_rsx_sync_epoch;
@@ -4971,7 +5427,12 @@ static u32 sink_bind_unit(u32 u, const rsx_dsp_texture* tp,
                 if (ok) {
                     /* RSX_ENG_CUBE_DUMP=<file> (debug): write the cube's raw guest
                      * bytes (6 faces) once, plus which surfaces covered it. */
-                    { static int dumped; const char* dp = getenv("RSX_ENG_CUBE_DUMP");
+                    {
+                      /* looked up once: this line runs for every bind of the ambient cube (about 1,360 a picture in 5-1).
+                       * On Windows the lookup (a lock and a search of the whole environment) was 7 % of the render thread of
+                       * an i7-9750H; on the PS5 it was 0.2 to 0.3 ms of it (flights 220 to 239, samples) */
+                      static int dumped, asked; static const char* dp;
+                      if (!asked) { asked = 1; dp = getenv("RSX_ENG_CUBE_DUMP"); }
                       if (dp && *dp && !dumped && g.frames > 600) {
                         dumped = 1;
                         const u8* raw = eng_guest_ptr(NULL, t.location, t.offset, span);
@@ -5173,6 +5634,23 @@ static struct {
     char first[2048];
 } s_pd;
 
+/* RSX_GEO_ASK's exact form: the whole next frame, pass by pass, into <dir>, with the raw values of every big target and
+ * depth buffer beside the pictures (<name>.raw), so that two ways of drawing can be compared bit by bit. */
+static char s_pd_ask[480]; static volatile int s_pd_asked; static int s_pd_one;
+void rsx_draw_engine_dump_frame(const char* dir)
+{
+    if (__atomic_load_n(&s_pd_asked, __ATOMIC_ACQUIRE)) return;
+    snprintf(s_pd_ask, sizeof s_pd_ask, "%s", dir);
+    __atomic_store_n(&s_pd_asked, 1, __ATOMIC_RELEASE);
+}
+static void pd_raw(const char* path, const void* p, size_t n)
+{
+    char nm[1100];
+    if (!s_pd_one || n < 1000000u) return;
+    snprintf(nm, sizeof nm, "%s.raw", path);
+    FILE* f = fopen(nm, "wb");
+    if (f) { fwrite(p, 1, n, f); fclose(f); }
+}
 static int pd_open_index(void)
 {
     char path[1024];
@@ -5298,6 +5776,7 @@ static void pd_write_surface(u32 slot, const char* path)
             fprintf(s_pd.index, "  R32F %s: min %g max %g mean %g\n", path, mn, mx,
                     n ? sum / (double)n : 0.0);
         }
+        pd_raw(path, raw, (size_t)s->w * s->h * bpp);
         fprintf(f, "P6\n%u %u\n255\n", s->w, s->h);
         fwrite(rgb, 1, (size_t)s->w * s->h * 3u, f);
         fclose(f);
@@ -5329,6 +5808,7 @@ static void pd_write_depth(u32 zslot, const char* path, float* lo_out, float* hi
             const float span = hi > lo ? hi - lo : 1.0f;
             for (size_t i = 0; i < (size_t)w * h; i++)
                 px[i] = (u8)((d[i] - lo) / span * 255.0f);
+            pd_raw(path, d, (size_t)w * h * 4u);
             fprintf(f, "P5\n%u %u\n255\n", w, h);
             fwrite(px, 1, (size_t)w * h, f);
             *lo_out = lo; *hi_out = hi;
@@ -5484,12 +5964,54 @@ static void pd_note(const u32* targets, u32 n_targets, u32 zslot,
     }
 }
 
+/* RSX_ASK_DATA=1: beside the exact frame of RSX_GEO_ASK, <dir>/draws.bin: what every draw into a colour target was given
+ * (constants, state, textures, and its vertices as the CPU converts them), one record a draw, to compare two frames
+ * draw by draw. Written after the draw is recorded; reads only. */
+typedef struct {
+    u32 magic, pass, draw, pipeline, prim, refs, verts, stride, occ, cuts, vp_bytes, fp_bytes, geo, hit, tex_mask, vtex_mask;
+    u32 n_attr, attrs[16], tex[16][4], handles[16], sampler_hash, rs_hash, poly_en, poly_f, poly_b, stencil_ref, db_lo, db_hi, scissor[4];
+    u64 fp_hash, used_hash;                     /* used_hash: the resident copy this draw was drawn from, 0 without one */
+} pd_rec;
+static FILE* s_pd_bin; static int s_pd_bin_on = -1;
+static u64 pd_hash(const void* p, size_t n)
+{
+    const u8* b = (const u8*)p; u64 h = 14695981039346656037ull;
+    for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211ull;
+    return h;
+}
+static void pd_bin_close(void) { if (s_pd_bin) { fclose(s_pd_bin); s_pd_bin = NULL; } }
+static int pd_bin_wanted(u32 color_mask)
+{
+    if (s_pd_bin_on < 0) { const char* v = getenv("RSX_ASK_DATA"); s_pd_bin_on = v && *v == '1'; }
+    if (!s_pd_bin_on || !s_pd_one || s_pd.state != 2 || !color_mask) return 0;
+    if (!s_pd_bin) {
+        char nm[1100]; snprintf(nm, sizeof nm, "%s/draws.bin", s_pd.dir);
+        s_pd_bin = fopen(nm, "wb");
+        if (s_pd_bin) setvbuf(s_pd_bin, NULL, _IOFBF, 1u << 20);
+    }
+    return s_pd_bin != NULL;
+}
+
 /* Called on every present: arm on the first frame heavy enough when no delay
  * was asked for, and while capturing, close the pass in progress and write
  * the presented surface. */
 static void pd_present(u32 presented)
 {
     if (s_pd.state == 0) pd_capturing();
+    if (s_pd_one && s_pd.state == 2 && (s_pd.open || s_pd.pass)) {     /* the one frame asked for is complete (a present without draws is none) */
+        pd_close_pass(); pd_bin_close();
+        if (s_pd.index) { fclose(s_pd.index); s_pd.index = NULL; }
+        if (s_pd.draws_log) { fclose(s_pd.draws_log); s_pd.draws_log = NULL; }
+        s_pd.state = 3;
+        fprintf(stderr, "[geo-ask] frame written, %u passes: %s\n", s_pd.pass, s_pd.dir);
+        __atomic_store_n(&s_pd_asked, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    if (s_pd.state == 3 && __atomic_load_n(&s_pd_asked, __ATOMIC_ACQUIRE)) {
+        s_pd_one = 1; s_pd.dir = s_pd_ask; s_pd.max_passes = 100000u; s_pd.pass = 0; s_pd.every = 1;
+        if (!pd_open_index()) __atomic_store_n(&s_pd_asked, 0, __ATOMIC_RELEASE);
+        return;
+    }
     if (s_pd.state == 1 && !s_pd.after_s && !(s_pd.trigger && *s_pd.trigger) &&
         g.guest_draws >= s_pd.min_draws) {
         if (pd_open_index())
@@ -5603,6 +6125,546 @@ static void eng_point_row(float row[RSX_VP_POINT_SIZE_ROW_FLOATS])
     row[3] = 0.0f;
 }
 
+/* PS3RECOMP_ENG_GEO_INPLACE (0 / unset: off, as before): geometry the game keeps in the RSX's local memory is
+ * read there by the vertex shader, as the RSX does: no cache lookup, no hash, no conversion, no copy.
+ *   =1  the game's own strips, its index bytes read in place too
+ *   =2  the same vertices, but the triangle list today's path makes (rebuilt every draw, for picture comparisons)
+ * A draw takes this path only if every attribute is an array in local memory with plain per-vertex stepping,
+ * offset and stride multiples of 4, and it is one triangle strip or list, unindexed or with 16-bit local
+ * indices, base index 0 and cut value 0xFFFF or no cuts. Everything else goes the old way, counted by reason.
+ * PS3RECOMP_ENG_GEO_RAW=1 (with the above): arrays in main memory too, which the game rewrites every frame: the vertices
+ * a draw uses are copied as they are when the draw is walked (no hash, no conversion) and decoded by the same shader.
+ * Also quads, points, lists with the restart switch on but no cut, and 16-bit indices in main memory.
+ * PS3RECOMP_ENG_GEO_CHECK=1: every draw is converted and drawn the old way, uncached, and the qualifying ones are
+ * also decoded in place and compared bit by bit (rsx_vk_inplace.h). RSX_GEO_AB=<s>: turns of s seconds. */
+enum { GEO_OK, GEO_NOT_READY, GEO_PRIM, GEO_SOURCE, GEO_DEFAULT_ATTR, GEO_MAIN_ATTR, GEO_DIVIDER, GEO_ALIGN,
+       GEO_RANGE, GEO_IDX32, GEO_IDX_MAIN, GEO_BASE, GEO_CUT, GEO_PIECES, GEO_RAW, GEO_REASONS };
+static const char* const s_geo_names[GEO_REASONS] = { "in place", "not ready", "primitive", "inline/immediate", "constant attribute",
+    "vertices in main memory", "divider", "alignment", "range", "32-bit indices", "indices in main memory", "base index", "cut value", "several pieces", "raw copy" };
+/* check: 1 always, 2 only in the turns of RSX_GEO_TURNS with the letter k (chk: now). every: one qualifying draw in so many. */
+static struct { int mode, now, check, ab, raw, chk; u32 every, pick; u64 n[GEO_REASONS], cold, verts; double t0; u32 frames0; u32* occ; u32 cap_occ; u32* ids; u32 cap_ids; } s_geo = { -1 };
+
+static double eng_now_ms(void);
+static int eng_geo_mode(void)
+{
+    if (s_geo.mode < 0) {
+        const char* e = getenv("PS3RECOMP_ENG_GEO_INPLACE"); const char* c = getenv("PS3RECOMP_ENG_GEO_CHECK");
+        const char* a = getenv("RSX_GEO_AB");
+        s_geo.mode = e ? atoi(e) : 0;
+        if (s_geo.mode < 0 || s_geo.mode > 2) s_geo.mode = 0;
+        s_geo.now = s_geo.mode;
+        s_geo.check = s_geo.mode && c ? (atoi(c) >= 2 ? 2 : atoi(c) == 1) : 0;
+        { const char* v = getenv("PS3RECOMP_ENG_GEO_CHECK_EVERY"); s_geo.every = v && atoi(v) > 1 ? (u32)atoi(v) : 1u; }
+        s_geo.ab = a ? atoi(a) : 0;
+        { const char* w = getenv("PS3RECOMP_ENG_GEO_RAW"); s_geo.raw = w && *w == '1'; }
+        if (s_geo.mode) fprintf(stderr, "[geo] geometry in place: mode %d%s%s\n", s_geo.mode, s_geo.raw ? ", main memory copied raw" : "", s_geo.check == 2 ? ", compared with today's way in the turns k" : s_geo.check ? ", checked, not drawn" : "");
+    }
+    return s_geo.mode;
+}
+/* For picture comparisons (RSX_GEO_ASK, the backend, between two frames): which way from the next frame on. */
+void rsx_draw_engine_geo_now(int way) { if (eng_geo_mode() && way >= 0 && way <= 2) s_geo.now = way; }
+/* This frame's turn: decided at a frame's start, never inside one. */
+static int eng_geo_turn(void)
+{
+    static u32 frame = 0xFFFFFFFFu; static int on = 1; static double t0 = -1.0;
+    if (s_geo.ab <= 0 || s_geo.check == 1) return 1;
+    if (frame != g.frames) {
+        frame = g.frames;
+        const double now = eng_now_ms();
+        if (t0 < 0.0) t0 = now;
+        const int was = on;
+        on = ((u64)((now - t0) / (s_geo.ab * 1000.0)) & 1u) != 0;
+        if (on != was) fprintf(stderr, "[geo-ab] %s\n", on ? "on" : "off");
+    }
+    return on;
+}
+static void eng_geo_report(void)
+{
+    const double now = eng_now_ms();
+    if (!s_geo.t0) { s_geo.t0 = now; s_geo.frames0 = g.frames; return; }
+    if (now - s_geo.t0 < 1000.0) return;
+    const double f = g.frames > s_geo.frames0 ? (double)(g.frames - s_geo.frames0) : 1.0;
+    fprintf(stderr, "[geo] per frame:");
+    for (u32 i = 0; i < GEO_REASONS; i++) if (s_geo.n[i]) fprintf(stderr, " %s %.1f;", s_geo_names[i], (double)s_geo.n[i] / f);
+    fprintf(stderr, " %.0f frames\n", f);
+    if (g.be->inplace_report) g.be->inplace_report(g.be->user);
+    memset(s_geo.n, 0, sizeof s_geo.n);
+    s_geo.t0 = now; s_geo.frames0 = g.frames;
+}
+
+/* How far the GPU is, in the game's own frame references (SET_REFERENCE). seen: walked by the render thread;
+ * done: everything recorded before it has completed. Written on the render thread, read by the game's. */
+static volatile u32 s_ref_seen, s_ref_done;
+static volatile int s_ref_ask;
+/* A draw that reads the game's memory in place may still be on the GPU while put differs from done: put counts such draws
+ * as the engine decides on them, done is put as of the last time the GPU was idle after everything handed to it.
+ * With the backend's calls on another thread (s_staged), put and the reference travel with the calls (eng_ref_pass, in
+ * order), and what counts as done is only what had come through when the GPU was idle. */
+static volatile u32 s_inp_put, s_inp_done;
+static u32 s_ref_passed, s_inp_passed;      /* the drawing thread's */
+static volatile int s_staged;
+static void eng_geo_late_all(void);
+int rsx_draw_engine_inplace_live(void) { return __atomic_load_n(&s_inp_put, __ATOMIC_ACQUIRE) != __atomic_load_n(&s_inp_done, __ATOMIC_ACQUIRE); }
+void rsx_draw_engine_set_staged(int on)     /* with every call made and the other thread asleep */
+{
+    s_ref_passed = s_ref_seen; s_inp_passed = s_inp_put; eng_geo_late_all();
+    s_staged = on;
+}
+static void eng_ref_pass(u64 ref, u64 put) { s_ref_passed = (u32)ref; s_inp_passed = (u32)put; }
+volatile unsigned long long g_rsx_guard_waits, g_rsx_guard_us;      /* hs_geo_guard.cpp */
+void rsx_draw_engine_note_ref(u32 v)
+{
+    __atomic_store_n(&s_ref_seen, v, __ATOMIC_RELEASE);
+    if (s_staged) g.be->in_order(g.be->user, eng_ref_pass, v, s_inp_put);
+}
+static void eng_geo_late_idle(void);
+void rsx_draw_engine_gpu_idle(void) 
+{
+    eng_geo_late_idle();
+    if (!s_staged) { s_ref_passed = s_ref_seen; s_inp_passed = s_inp_put; }
+    __atomic_store_n(&s_inp_done, s_inp_passed, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_ref_done, s_ref_passed, __ATOMIC_RELEASE);
+}
+u32  rsx_draw_engine_gpu_ref(void) { return __atomic_load_n(&s_ref_done, __ATOMIC_ACQUIRE); }
+u32  rsx_draw_engine_seen_ref(void) { return __atomic_load_n(&s_ref_seen, __ATOMIC_ACQUIRE); }
+void rsx_draw_engine_ask_gpu(void) { __atomic_store_n(&s_ref_ask, 1, __ATOMIC_RELEASE); }
+/* Render thread, between commands: a game thread waits for the GPU (hs_geo_guard.cpp). */
+void rsx_draw_engine_serve_gpu(void)
+{
+    if (!__atomic_load_n(&s_ref_ask, __ATOMIC_RELAXED) || !__atomic_exchange_n(&s_ref_ask, 0, __ATOMIC_ACQ_REL)) return;
+    if (g.ready && g.be && g.be->submit_and_wait) g.be->submit_and_wait(g.be->user, 0u);
+}
+
+/* RSX_GEO_TURNS=<seconds>:<letters> (measurement): ways of handling geometry in turns inside one run, in the order of
+ * the letters, again and again: t one place in the cache (as released), c four places (needs PS3RECOMP_ENG_VC_WAYS=4),
+ * n read in place (needs PS3RECOMP_ENG_GEO_INPLACE=1), k drawn today's way (four places) while one qualifying draw in
+ * PS3RECOMP_ENG_GEO_CHECK_EVERY is also read in place and compared (needs PS3RECOMP_ENG_GEO_CHECK=2); k also makes the
+ * programs the turns n will need. If the port counts turns of its own (g_rsx_turn_clock: native main's, HS_PN_AB) one of
+ * ours is one of its, and the seconds here do not matter. Every second a "[geo1]" line. The first 1.5 s of a turn are not counted. One "[turn]" line a
+ * turn: the render thread's busy time a frame, of it its waits for the GPU and the window, and the geometry block:
+ * look = keys, hashing, lookups or the decision; convert = fetch, conversion, index list, storing; draw = the backend's
+ * draw with its upload or raw copy, less waits inside. Main's processor time a frame if the port gives it. */
+extern volatile unsigned long long g_rsx_walker_busy_qpc;
+extern unsigned long long g_rsx_vk_wait_qpc;
+extern double rsx_vk_qpc_per_ms(void);
+extern void rsx_vk_wait_mine(void);
+extern unsigned long long g_rsx_vk_wait_kind[3], g_rsx_gpu_ns, g_rsx_gpu_cbs;
+u64 (*g_rsx_turn_main_wait)(void);      /* counter ticks main has stood in its end-of-frame wait for the render thread */
+u64 (*g_rsx_turn_main_cycles)(void);
+volatile u32 g_rsx_turn_clock;           /* the port's turn number, 0 = it has none */
+volatile int g_rsx_turn_native = -1;     /* and what it is: 1 native main, 0 the old code */
+volatile int g_rsx_turn_geo;             /* our letter now, for the port's turn line; 0 = no turns, '-' = in place asked for but not available */
+static struct { int on; double secs; char ways[24]; u32 n, at, count, clk; u64 look0, conv0, draw0, draws0, refs0, asked0, wait_in0; double t0, m0; int warm; u32 f0; u64 look, conv, draw, draws, asked, refs, wait_in, tk0, busy0, wait0, main0, mw0, asked1, kind0[3], gpu0, cbs0; u32 ref0, empty, fl0; } s_turn = { -1 };
+extern u32 cellGcm_flip_request_count(void);
+/* May the GPU read the game's memory? HS_GEO_RIGHTS: unset or 1 = the pages' rights are looked at when the memory has been
+ * imported and as each turn begins (without turns: every 600 presents); one page without them, or any call that changes a
+ * protection in between, and nothing is read in place until the next look: today's way, and the log says so (flights 243
+ * and 244 died of one such page). 2 = nothing is refused, but every draw read in place is held against the books, for the
+ * PC's emulation. HS_GEO_WALK=1: with that look, the GPU reads the whole range itself, a megabyte at a time, each named
+ * in the log before it is read. */
+extern unsigned ps3_gpu_range_check(const char* when);              /* runtime/spu/spu_vm_pagemap.c */
+extern u32 ps3_gpu_range_lost(u32 ea, u32 bytes);
+extern volatile unsigned g_ps3_gpu_range_calls, g_ps3_gpu_range_ok;
+static struct { int mode, refused, walk; u64 seen, lost, turns; } s_rights = { -1 };
+static int eng_rights_mode(void)
+{
+    if (s_rights.mode < 0) {
+        const char* e = getenv("HS_GEO_RIGHTS"); s_rights.mode = e && *e == '2' ? 2 : 1;
+        e = getenv("HS_GEO_WALK"); s_rights.walk = e && *e == '1';
+    }
+    return s_rights.mode;
+}
+static int eng_rights_ok(void)
+{
+    if (eng_rights_mode() == 2) return 1;
+    if (!s_rights.refused && g_ps3_gpu_range_calls != g_ps3_gpu_range_ok) {
+        s_rights.refused = 1;
+        fprintf(stderr, "[geo-rights] a protection changed since the last look (calls %u): nothing is read in place until the next one\n", g_ps3_gpu_range_calls);
+    }
+    return !s_rights.refused;
+}
+static void eng_rights_look(const char* when, char way)
+{
+    if (!s_geo.mode) return;
+    eng_rights_mode();
+    if (g.be && g.be->inplace_ready) g.be->inplace_ready(g.be->user);      /* the import, once: with the first look, before any draw needs it */
+    const unsigned bad = ps3_gpu_range_check(when);
+    s_rights.refused = bad && s_rights.mode != 2;
+    if (bad && (way == 'n' || way == 'k')) {
+        s_rights.turns++;
+        fprintf(stderr, "[geo-rights] %s: %s\n", when, s_rights.refused ? "IN PLACE REFUSED for this turn, today's way" : "would be refused (HS_GEO_RIGHTS=2: goes on)");
+    }
+    if (!bad && s_rights.walk && g.be && g.be->inplace_walk) g.be->inplace_walk(g.be->user, when);
+}
+static void eng_geo_span(const u8* p, u32 n, int cut, u32* lo, u32* hi);
+/* HS_GEO_RIGHTS=2: does this draw read a page that has lost the GPU's rights? */
+static void eng_rights_draw(const rsx_be_inplace* d, u32 nslots)
+{
+    u32 lo = d->first, hi = d->first + d->count - 1u, bad = 0;
+    if (!d->count) return;
+    s_rights.seen++;
+    if (d->indexed) {
+        const u8* p = d->index_raw ? d->range[d->index_raw - 1u].p : vm_base + 0xC0000000u + d->index_offset;
+        eng_geo_span(p, d->count, d->restart != 0, &lo, &hi); hi &= 0x7FFFFFFFu;
+        if (!d->index_raw) bad = ps3_gpu_range_lost(0xC0000000u + d->index_offset, d->count * 2u);
+        if (lo > hi) return;
+    }
+    for (u32 k = 0; k < nslots && !bad; k++) {
+        if (d->raw[k]) continue;
+        const u32 st = (d->addr[k] >> 26) << 2, at = 0xC0000000u + ((d->addr[k] & 0x3FFFFFFu) << 2);
+        bad = ps3_gpu_range_lost(at + lo * st, (hi - lo) * st + 16u);
+    }
+    if (bad && s_rights.lost++ < 12u)
+        fprintf(stderr, "[geo-rights] the draw %llu read in place reads the page %08X, whose GPU rights an SPU transfer has taken away on the PS5\n", (unsigned long long)s_rights.seen, bad);
+}
+/* 0: no turn n in the letters, its programs are never needed; 1: the turns k build them; 2: HS_GEO_WARM=1, every turn does */
+static int eng_geo_warm(void)
+{
+    static int m = -1;
+    if (m < 0) { const char* e = getenv("HS_GEO_WARM"); m = !strchr(s_turn.ways, 'n') ? 0 : e && *e == '1' ? 2 : 1; }
+    return m;
+}
+static void eng_turn_set(char w)
+{
+    { char when[40]; snprintf(when, sizeof when, "turn %u = %c", s_turn.count + 1u, w); eng_rights_look(when, w); }
+    s_geo.now = w == 'n' || (w == 'k' && s_geo.check == 2) ? 1 : 0;
+    s_geo.chk = w == 'k';
+    s_vcw.now = w == 't' ? 1 : s_vcw.max;
+    g_rsx_turn_geo = s_rights.refused && (w == 'n' || w == 'k') ? '-' : w;
+}
+/* Once a second while RSX_GEO_TURNS is on: the turn, how many draws went which way, the comparison, the guard, the time. */
+static void eng_geo_line(double now, int close)
+{
+    static double t; static u32 fl; static u64 n0[GEO_REASONS], cold0, c0[6], lk, cv, dr, wi, as; static unsigned long long busy, gw, gu;
+    u64 c[6] = { 0 };
+    if (t > 0.0 && now - t < (close ? 100.0 : 1000.0)) return;
+    if (g.be->inplace_counts) g.be->inplace_counts(g.be->user, c);
+    const u32 f = cellGcm_flip_request_count() - fl;
+    if (t > 0.0 && f && s_turn.asked > as) {
+        const double ms = now - t, q = rsx_vk_qpc_per_ms() * f; static u64 tk0; const u64 tk = ENG_TICKS();
+        const double k = tk0 && tk > tk0 ? ms / (double)(tk - tk0) / f : 0.0; tk0 = tk;
+        const u64 in = s_geo.n[GEO_OK] - n0[GEO_OK], raw = s_geo.n[GEO_RAW] - n0[GEO_RAW], all = s_turn.asked - as;
+        const int drawn = s_geo.now && !s_geo.chk;
+        if (s_geo.now && !in && !raw && s_geo.n[GEO_NOT_READY] != n0[GEO_NOT_READY]) g_rsx_turn_geo = '-';
+        fprintf(stderr, "[geo1] %c main %s: %.2f s, %u flips; a flip: %.0f draws, read in place %.1f, raw copy %.1f (%.3f MB), old path %.1f",
+                s_turn.ways[s_turn.at], g_rsx_turn_native < 0 ? "-" : g_rsx_turn_native ? "native" : "old", ms / 1000.0, f, (double)all / f,
+                drawn ? (double)in / f : 0.0, drawn ? (double)raw / f : 0.0, (double)(c[0] - c0[0]) / 1048576.0 / f, (double)(drawn ? all - in - raw : all) / f);
+        for (u32 i = 0; i < GEO_REASONS; i++) if (i != GEO_OK && i != GEO_RAW && s_geo.n[i] != n0[i]) fprintf(stderr, ", %s %.1f", s_geo_names[i], (double)(s_geo.n[i] - n0[i]) / f);
+        fprintf(stderr, "; compared %llu draws, MISMATCHES so far %llu; guard waits %llu, %llu us; render thread %.2f ms a flip, geometry %.2f (look %.2f convert %.2f draw %.2f); new programs %llu in %.1f ms, failed so far %llu; %llu draws today's way while their program is made\n",
+                (unsigned long long)(c[1] - c0[1]), (unsigned long long)c[2], g_rsx_guard_waits - gw, g_rsx_guard_us - gu, (double)(g_rsx_walker_busy_qpc - busy) / q,
+                (double)(s_turn.look - lk + s_turn.conv - cv + s_turn.draw - dr) * k - (double)(s_turn.wait_in - wi) / q, (double)(s_turn.look - lk) * k, (double)(s_turn.conv - cv) * k,
+                (double)(s_turn.draw - dr) * k - (double)(s_turn.wait_in - wi) / q, (unsigned long long)(c[3] - c0[3]), (double)(c[4] - c0[4]) / rsx_vk_qpc_per_ms(), (unsigned long long)c[5], (unsigned long long)(s_geo.cold - cold0));
+        if (s_geo.now && s_rights.refused) fprintf(stderr, "[geo-rights] in place REFUSED in this turn: today's way\n");
+        if (s_rights.mode == 2) fprintf(stderr, "[geo-rights] draws read in place %llu, of them from pages without the GPU's rights %llu\n", (unsigned long long)s_rights.seen, (unsigned long long)s_rights.lost);
+        if (s_geo.chk && g.be->inplace_report) g.be->inplace_report(g.be->user);
+    }
+    t = now; fl += f; memcpy(n0, s_geo.n, sizeof n0); cold0 = s_geo.cold; memcpy(c0, c, sizeof c0); lk = s_turn.look; cv = s_turn.conv; dr = s_turn.draw; wi = s_turn.wait_in; as = s_turn.asked;
+    busy = g_rsx_walker_busy_qpc; gw = g_rsx_guard_waits; gu = g_rsx_guard_us;
+}
+volatile unsigned long g_rsx_draws_asked, g_rsx_presents_empty;       /* HS_FRAME_COUNTS */
+static void eng_turns_frame(void)
+{
+    { static unsigned long last; if (g_rsx_draws_asked == last) g_rsx_presents_empty = g_rsx_presents_empty + 1; last = g_rsx_draws_asked; }
+    if (s_turn.on < 0) {
+        const char* e = getenv("RSX_GEO_TURNS"); const char* c = e ? strchr(e, ':') : NULL;
+        s_turn.on = 0;
+        if (!c || atof(e) < 2.0) return;
+        s_turn.secs = atof(e);
+        for (c++; *c && s_turn.n < sizeof s_turn.ways - 1u; c++) if (*c == 't' || *c == 'c' || *c == 'n' || *c == 'k') s_turn.ways[s_turn.n++] = *c;
+        if (!s_turn.n) return;
+        eng_geo_mode(); eng_vc_mode();
+        rsx_vk_wait_mine();
+        s_turn.on = 1; s_turn.t0 = eng_now_ms(); eng_turn_set(s_turn.ways[0]);
+        fprintf(stderr, "[turn] %.0f s each: %s; places %d, in place %s\n", s_turn.secs, s_turn.ways, s_vcw.max, s_geo.mode ? "possible" : "OFF, n means t");
+        return;
+    }
+    if (!s_turn.on) { static u32 n; if (s_geo.mode > 0 && ++n % 600u == 0u) eng_rights_look("600 presents later", 'n'); return; }
+    const double now = eng_now_ms();
+    const u32 clk = g_rsx_turn_clock;
+    const int over = clk || s_turn.clk ? clk != s_turn.clk : now - s_turn.t0 >= s_turn.secs * 1000.0;
+    eng_geo_line(now, over);
+    if (s_turn.warm) { s_turn.empty += s_turn.asked == s_turn.asked1; s_turn.asked1 = s_turn.asked; }     /* a present with no draw since the one before */
+    if (!s_turn.warm && now - s_turn.t0 >= 1500.0) {
+        s_turn.warm = 1; s_turn.m0 = now; s_turn.f0 = g.frames;
+        s_turn.look0 = s_turn.look; s_turn.conv0 = s_turn.conv; s_turn.draw0 = s_turn.draw; s_turn.asked0 = s_turn.asked;
+        s_turn.refs0 = s_turn.refs; s_turn.draws0 = s_turn.draws; s_turn.wait_in0 = s_turn.wait_in;
+        s_turn.tk0 = ENG_TICKS(); s_turn.busy0 = g_rsx_walker_busy_qpc; s_turn.wait0 = g_rsx_vk_wait_qpc;
+        s_turn.main0 = g_rsx_turn_main_cycles ? g_rsx_turn_main_cycles() : 0;
+        for (u32 i = 0; i < 3u; i++) s_turn.kind0[i] = g_rsx_vk_wait_kind[i];
+        s_turn.gpu0 = g_rsx_gpu_ns; s_turn.cbs0 = g_rsx_gpu_cbs; s_turn.fl0 = cellGcm_flip_request_count();
+        s_turn.ref0 = s_ref_seen; s_turn.empty = 0; s_turn.asked1 = s_turn.asked;
+        s_turn.mw0 = g_rsx_turn_main_wait ? g_rsx_turn_main_wait() : 0;
+    }
+    if (!over) return;
+    const u32 fr = g.frames - s_turn.f0;
+    if (s_turn.warm && fr && now > s_turn.m0) {
+        const double ms = now - s_turn.m0, tk = (double)(ENG_TICKS() - s_turn.tk0) / ms * fr, qp = rsx_vk_qpc_per_ms() * fr;
+        const double wait = (double)(g_rsx_vk_wait_qpc - s_turn.wait0) / qp, win = (double)(s_turn.wait_in - s_turn.wait_in0) / qp;
+        const u64 asked = s_turn.asked - s_turn.asked0, refs = s_turn.refs - s_turn.refs0, draws = s_turn.draws - s_turn.draws0;
+        const u64 mc = g_rsx_turn_main_cycles ? g_rsx_turn_main_cycles() - s_turn.main0 : 0;
+        fprintf(stderr, "[turn] %u %c: %u frames, %.3f ms a frame; render thread busy %.3f, of it waiting for GPU and window %.3f; "
+                        "geometry: look %.3f convert %.3f draw %.3f; %.0f draws; main's processor time %.3f, its wait for the render thread %.3f; asked for %.1f draws, %.0f vertex numbers, not drawn %.2f; the game's own frames %u, presents without a draw %u\n",
+                s_turn.count, s_turn.ways[s_turn.at], fr, ms / fr, (double)(g_rsx_walker_busy_qpc - s_turn.busy0) / qp, wait,
+                (double)(s_turn.look - s_turn.look0) / tk, (double)(s_turn.conv - s_turn.conv0) / tk, (double)(s_turn.draw - s_turn.draw0) / tk - win, (double)draws / fr, (double)mc / tk,
+                g_rsx_turn_main_wait ? (double)(g_rsx_turn_main_wait() - s_turn.mw0) / qp : 0.0,
+                (double)asked / fr, (double)refs / fr, (double)(asked - draws) / fr, s_ref_seen - s_turn.ref0, s_turn.empty);
+        const double sec = ms / 1000.0, kq = rsx_vk_qpc_per_ms();
+        fprintf(stderr, "[turn2] %u %c: per second: flips %.2f, draws %.0f, vertex numbers %.0f; render thread %.1f ms; its waits: window and presents %.2f, next command buffer still on the GPU %.2f, for all %.2f; "
+                        "GPU at the draws %.1f ms in %.0f command buffers\n",
+                s_turn.count, s_turn.ways[s_turn.at], (cellGcm_flip_request_count() - s_turn.fl0) / sec, (double)asked / sec, (double)refs / sec,
+                (double)(g_rsx_walker_busy_qpc - s_turn.busy0) / kq / sec, (double)(g_rsx_vk_wait_kind[0] - s_turn.kind0[0]) / kq / sec,
+                (double)(g_rsx_vk_wait_kind[1] - s_turn.kind0[1]) / kq / sec, (double)(g_rsx_vk_wait_kind[2] - s_turn.kind0[2]) / kq / sec,
+                (double)(g_rsx_gpu_ns - s_turn.gpu0) / 1e6 / sec, (double)(g_rsx_gpu_cbs - s_turn.cbs0) / sec);
+    }
+    s_turn.count++; s_turn.at = clk ? (clk - 1u) % s_turn.n : (s_turn.at + 1u) % s_turn.n; s_turn.clk = clk; s_turn.t0 = now; s_turn.warm = 0;
+    eng_turn_set(s_turn.ways[s_turn.at]);
+}
+
+/* The lowest and highest of n big-endian 16-bit indices. cut: 0xFFFF is no vertex; hi's top bit says that one is there. */
+static void eng_geo_span(const u8* p, u32 n, int cut, u32* lo, u32* hi)
+{
+    u16 a = 0xFFFFu, b = 0, c = 0;          /* b: highest plus one, so that 0xFFFF counts as nothing */
+    for (u32 i = 0; i < n; i++) {
+        u16 v; memcpy(&v, p + i * 2u, 2); v = (u16)(v << 8 | v >> 8);
+        const u16 w = (u16)(v + 1u);
+        a = v < a ? v : a; b = w > b ? w : b; c = v > c ? v : c;
+    }
+    if (cut) { *lo = a; *hi = (b ? b - 1u : 0u) | (c == 0xFFFFu ? 0x80000000u : 0u); if (!b) *lo = 0xFFFFu; }
+    else { *lo = a; *hi = c; }
+}
+static u32 eng_geo_why(const rsx_vertex_layout_plan* layout, u32 prim, rsx_be_inplace* d)
+{
+    memset(d, 0, sizeof *d);
+    if (!g.be->inplace_ready || !g.be->draw_inplace || !g.be->inplace_ready(g.be->user)) return GEO_NOT_READY;
+    if (prim != 5u && prim != 6u && !(s_geo.raw && (prim == 1u || (prim == 8u && dc.n_arr && !dc.n_idx)))) return GEO_PRIM;
+    if (dc.n_immediate || dc.inl_bytes || (dc.n_arr && dc.n_idx) || (!dc.n_arr && !dc.n_idx) || !layout->count) return GEO_SOURCE;
+    const u32 pieces = dc.n_idx ? dc.n_idx : dc.n_arr;
+    if (pieces >= ENG_MAX_BATCHES) return GEO_PIECES;
+    const u32 first = dc.n_idx ? dc.idx[0].first : dc.arr[0].first;
+    u64 count = 0;
+    for (u32 i = 0; i < pieces; i++) {      /* the old path runs the pieces together: the same only if they follow each other */
+        const u32 at = dc.n_idx ? dc.idx[i].first : dc.arr[i].first, n = dc.n_idx ? dc.idx[i].count : dc.arr[i].count;
+        if (n && at != first + count) return GEO_PIECES;
+        count += n;
+    }
+    if (count > 0xFFFFFu || (u64)first + count > 0xFFFFFFu) return GEO_RANGE;
+    u32 top = 0;                            /* the highest vertex number the GPU could fetch */
+    u32 lo = first, hi = 0;                 /* the vertices the draw uses, for the raw copy; hi 0: not looked at yet */
+    const u8* idx = NULL;
+    if (dc.n_idx) {
+        rsx_dsp_index_array ia;
+        rsx_dsp_get_index_array(&g.rsx, &ia);
+        if (ia.is_u32) return GEO_IDX32;
+        if (ia.location && !s_geo.raw) return GEO_IDX_MAIN;
+        if (rsx_dsp_vertex_data_base_index(&g.rsx)) return GEO_BASE;
+        int cuts = rsx_dsp_restart_index_enabled(&g.rsx, 0) != 0;
+        if (cuts && (rsx_dsp_restart_index(&g.rsx) != 0xFFFFu || (prim != 6u && !s_geo.raw))) return GEO_CUT;
+        const u64 at = (u64)ia.offset + (u64)first * 2u;
+        if ((at & 1u) || at + count * 2u > 0x0F900000u) return GEO_RANGE;
+        if (s_geo.raw) {
+            idx = eng_fetch_ptr(NULL, ia.location ? RSX_LOCATION_MAIN : RSX_LOCATION_LOCAL, (u32)at, (u32)count * 2u);
+            if (!idx) return GEO_RANGE;
+            if (cuts && prim != 6u) {       /* a list with the switch on: the same as off if no index cuts */
+                eng_geo_span(idx, (u32)count, 1, &lo, &hi);
+                if (hi & 0x80000000u) return GEO_CUT;
+                cuts = 0;
+            }
+            if (ia.location) {
+                d->range[0].p = idx; d->range[0].ea = cellGcmResolveLocated(0, (u32)at); d->range[0].bytes = (u32)count * 2u;
+                d->n_raw = d->index_raw = 1;
+            }
+        }
+        d->indexed = 1; d->restart = (u32)cuts; d->index_offset = (u32)at;
+        top = 0xFFFFu;
+    } else {
+        if ((u64)first + count > 0xFFFFFu) return GEO_RANGE;
+        d->first = first;
+        top = count ? first + (u32)count - 1u : first;
+    }
+    d->count = prim == 5u ? (u32)(count - count % 3u) : prim == 8u ? (u32)count & ~3u : (u32)count;
+    d->quads = prim == 8u;
+    if (d->quads && (d->count / 4u > 65536u || !d->count)) return GEO_RANGE;
+    u32 group_end[RSX_BE_INPLACE_RANGES], group_at[RSX_BE_INPLACE_RANGES], group_stride[RSX_BE_INPLACE_RANGES];
+    rsx_vertex_fetch_plan fp;
+    rsx_vertex_fetch_plan_init(&fp, &g.rsx, layout, eng_fetch_ptr, NULL);
+    d->nslots = layout->count;
+    for (u32 k = 0; k < layout->count; k++) {
+        const u32 attr = layout->attrs[k];
+        const rsx_vertex_fetch_attr* f = &fp.attr[attr];
+        if (!f->desc.type || !f->desc.size || !f->elem_size) return GEO_DEFAULT_ATTR;
+        if (f->desc.location != RSX_LOCATION_LOCAL && !s_geo.raw) return GEO_MAIN_ATTR;
+        if (!rsx_vertex_freq_plain(f->desc.frequency, (fp.divider_mask >> attr) & 1u)) return GEO_DIVIDER;
+        if (f->desc.type > 7u || f->desc.size > 4u) return GEO_ALIGN;
+        const u32 at = rsx_dsp_resolve_vertex_offset(fp.base_offset, f->desc.offset);
+        if ((at & 3u) || (f->stride & 3u) || f->stride > 252u) return GEO_ALIGN;
+        d->type[k] = (u8)f->desc.type; d->size[k] = (u8)f->desc.size;
+        if (f->desc.location != RSX_LOCATION_LOCAL) {       /* interleaved arrays share one range, whole vertices */
+            u32 r = d->index_raw;
+            while (r < d->n_raw && !(group_stride[r] == f->stride && f->stride && at / f->stride == group_at[r] / f->stride)) r++;
+            if (r == d->n_raw) {
+                if (r == RSX_BE_INPLACE_RANGES) return GEO_RANGE;
+                d->n_raw++; group_at[r] = at; group_end[r] = at + f->elem_size; group_stride[r] = f->stride;
+            }
+            if (at < group_at[r]) group_at[r] = at;
+            if (at + f->elem_size > group_end[r]) group_end[r] = at + f->elem_size;
+            d->raw[k] = (u8)(r + 1u);
+            d->addr[k] = at;                                /* made relative below */
+            continue;
+        }
+        if ((u64)at + (u64)top * f->stride + 16u > 0x0F900000u) return GEO_RANGE;
+        if (s_geo.raw && eng_tiled(RSX_LOCATION_LOCAL, at + first * (d->indexed ? 0u : f->stride), (u32)(d->indexed ? 0u : count - 1u) * f->stride + f->elem_size)) return GEO_RANGE;
+        d->addr[k] = at >> 2 | (f->stride >> 2) << 26;
+    }
+    if (d->n_raw == d->index_raw) return GEO_OK;
+    u64 total = 0;                          /* the backend's room for one draw is 16 MB */
+    if (idx) { if (!hi) eng_geo_span(idx, (u32)count, d->restart != 0, &lo, &hi); hi &= 0x7FFFFFFFu; if (lo > hi) return GEO_RANGE; }
+    else { lo = first; hi = first + (u32)count - 1u; }
+    for (u32 r = d->index_raw; r < d->n_raw; r++) {
+        const u32 st = group_stride[r];
+        const u64 from = (u64)group_at[r] + (u64)lo * st, to = (u64)group_end[r] + (u64)hi * st;
+        if (to > 0x10000000u || to - from > (8u << 20) || (total += to - from) > (14u << 20)) return GEO_RANGE;
+        d->range[r].p = eng_fetch_ptr(NULL, RSX_LOCATION_MAIN, (u32)from, (u32)(to - from));
+        if (!d->range[r].p) return GEO_RANGE;
+        d->range[r].ea = cellGcmResolveLocated(0, (u32)from); d->range[r].bytes = (u32)(to - from);
+        for (u32 k = 0; k < layout->count; k++)
+            if (d->raw[k] == r + 1u) d->addr[k] = (((d->addr[k] - (u32)from) >> 2) & 0x3FFFFFFu) | (st >> 2) << 26;
+    }
+    return GEO_RAW;
+}
+
+/* PS3RECOMP_ENG_GEO_LATE=1: does the game write a range of local memory that a draw reads in place before the GPU has
+ * finished the draw? Every range (indices; vertices from the first to the last one used, attributes of one array
+ * together) is hashed when the render thread records its first draw of a batch and again when the GPU has gone idle,
+ * before anybody is told so. The window is a little longer than the GPU's reading, so a change is a POSSIBLE early
+ * write; no change is a proof, but for bytes written back to what they were. =2: every 20,000th range is spoiled.
+ * The records are a ring: n is written by the thread that walks the commands, passed (up to where the draws have been
+ * handed to the driver) and done by the one that hands them over, the same one unless s_staged. A range asked for again
+ * while its first record is not done keeps the first one's hash and takes its place. */
+#define GEO_LATE_CAP 262144u
+typedef struct { u32 at, bytes, ref, index; u64 h; const u8* p; double t; u32 gone; } eng_geo_late_rec;
+static struct { int on; eng_geo_late_rec* rec; u64* tab; volatile u64 n, done; u64 passed; u64 idles, ranges, bytes, full, draws, planted, changed_v, changed_i, told, serial; double t_last; } s_late = { -1 };
+static int eng_geo_late_on(void)
+{
+    if (s_late.on < 0) {
+        const char* e = getenv("PS3RECOMP_ENG_GEO_LATE");
+        s_late.on = e ? atoi(e) : 0;
+        if (s_late.on) {
+            s_late.rec = (eng_geo_late_rec*)malloc(sizeof(eng_geo_late_rec) * GEO_LATE_CAP);
+            s_late.tab = (u64*)calloc(GEO_LATE_CAP, sizeof(u64));
+            if (!s_late.rec || !s_late.tab) s_late.on = 0;
+            else fprintf(stderr, "[geo-late] on%s\n", s_late.on == 2 ? ", with planted changes" : "");
+        }
+    }
+    return s_late.on;
+}
+static void eng_geo_late_add(u32 at, u32 bytes, u32 index)
+{
+    if (!bytes) return;
+    const u32 k = ((at * 2654435761u) ^ (bytes * 2246822519u)) >> 14;     /* 18 bits: GEO_LATE_CAP */
+    const u64 done = __atomic_load_n(&s_late.done, __ATOMIC_ACQUIRE), was = s_late.tab[k];
+    if (s_late.n - done >= GEO_LATE_CAP - 1u) { s_late.full++; return; }
+    const u8* p = eng_fetch_ptr(NULL, RSX_LOCATION_LOCAL, at, bytes);
+    if (!p) { s_late.full++; return; }
+    eng_geo_late_rec* r = &s_late.rec[s_late.n & (GEO_LATE_CAP - 1u)];
+    eng_geo_late_rec* o = was > done ? &s_late.rec[(was - 1u) & (GEO_LATE_CAP - 1u)] : NULL;
+    if (o && (o->at != at || o->bytes != bytes)) o = NULL;
+    r->at = at; r->bytes = bytes; r->index = index; r->p = p; r->gone = 0;
+    if (o) { r->ref = o->ref; r->t = o->t; r->h = o->h; __atomic_store_n(&o->gone, 1u, __ATOMIC_RELAXED); }
+    else {
+        r->ref = s_ref_seen; r->t = eng_now_ms(); r->h = eng_vc_hash(1469598103934665603ull, p, bytes);
+        if (s_late.on == 2 && ++s_late.serial % 20000u == 0) { r->h ^= 1u; s_late.planted++; }
+    }
+    __atomic_store_n(&s_late.n, s_late.n + 1u, __ATOMIC_RELEASE);
+    s_late.tab[k] = s_late.n;
+}
+static void eng_geo_late_pass(u64 n, u64 b) { (void)b; s_late.passed = n; }
+static void eng_geo_late_draw(const rsx_be_inplace* d)
+{
+    if (!eng_geo_late_on() || !d->count) return;
+    s_late.draws++;
+    u32 lo = d->first, hi = d->first + d->count - 1u;
+    if (d->indexed) {
+        const u8* idx = d->index_raw ? d->range[d->index_raw - 1u].p : eng_fetch_ptr(NULL, RSX_LOCATION_LOCAL, d->index_offset, d->count * 2u);
+        if (!idx) { s_late.full++; return; }
+        if (!d->index_raw) eng_geo_late_add(d->index_offset, d->count * 2u, 1u);
+        eng_geo_span(idx, d->count, d->restart != 0, &lo, &hi);
+        hi &= 0x7FFFFFFFu;
+        if (lo > hi) return;
+    }
+    static const u8 elem[8] = { 0, 2, 4, 2, 1, 2, 4, 1 };         /* bytes a component; type 6 is one 32-bit word */
+    u32 done = 0;
+    for (u32 k = 0; k < d->nslots; k++) {
+        if (d->raw[k] || (done >> k & 1u)) continue;
+        const u32 st = (d->addr[k] >> 26) << 2, a = (d->addr[k] & 0x3FFFFFFu) << 2;
+        u32 from = a, to = a + (d->type[k] == 6u ? 4u : (u32)elem[d->type[k] & 7u] * d->size[k]);
+        for (u32 j = k + 1u; j < d->nslots && st; j++) {
+            const u32 aj = (d->addr[j] & 0x3FFFFFFu) << 2;
+            if (d->raw[j] || (d->addr[j] >> 26) << 2 != st || aj / st != a / st) continue;
+            const u32 ej = aj + (d->type[j] == 6u ? 4u : (u32)elem[d->type[j] & 7u] * d->size[j]);
+            if (aj < from) from = aj;
+            if (ej > to) to = ej;
+            done |= 1u << j;
+        }
+        eng_geo_late_add(from + lo * st, to - from + (hi - lo) * st, 0u);
+    }
+}
+static void eng_geo_late_idle(void)
+{
+    if (s_late.on <= 0) return;
+    if (!s_staged) s_late.passed = s_late.n;
+    if (s_late.passed == s_late.done) return;
+    const double now = eng_now_ms();
+    for (u64 i = s_late.done; i != s_late.passed; i++) {
+        const eng_geo_late_rec* r = &s_late.rec[i & (GEO_LATE_CAP - 1u)];
+        const u8* p = r->p;
+        if (__atomic_load_n(&r->gone, __ATOMIC_RELAXED)) continue;
+        s_late.ranges++; s_late.bytes += r->bytes;
+        if (p && eng_vc_hash(1469598103934665603ull, p, r->bytes) == r->h) continue;
+        if (r->index) s_late.changed_i++; else s_late.changed_v++;
+        if (s_late.told++ < 200u)
+            fprintf(stderr, "[geo-late] CHANGED %s at C%07X, %u bytes, recorded after reference %u, now %u, batch open for %.2f ms\n",
+                    r->index ? "indices" : "vertices", r->at, r->bytes, r->ref, s_ref_seen, now - r->t);
+    }
+    s_late.idles++;
+    __atomic_store_n(&s_late.done, s_late.passed, __ATOMIC_RELEASE);
+    if (now - s_late.t_last > 1000.0) {
+        s_late.t_last = now;
+        fprintf(stderr, "[geo-late] %llu draws, %llu ranges compared (%llu MB) at %llu times the GPU was idle, not looked at %llu, planted %llu; CHANGED before the GPU was done: vertices %llu, indices %llu\n",
+                (unsigned long long)s_late.draws, (unsigned long long)s_late.ranges, (unsigned long long)(s_late.bytes >> 20), (unsigned long long)s_late.idles,
+                (unsigned long long)s_late.full, (unsigned long long)s_late.planted, (unsigned long long)s_late.changed_v, (unsigned long long)s_late.changed_i);
+    }
+}
+
+static void eng_geo_late_all(void) { s_late.passed = s_late.n; }
+
+/* Mode 2: the triangle list of today's path over the same vertices, by vertex number. NULL: nothing to draw. */
+static const u32* eng_geo_list(const rsx_be_inplace* d, u32 prim, u32* n_out)
+{
+    *n_out = 0;
+    if (s_geo.cap_occ < d->count) {
+        u32* n = (u32*)realloc(s_geo.occ, (size_t)d->count * 4u);
+        if (!n) return NULL;
+        s_geo.occ = n; s_geo.cap_occ = d->count;
+    }
+    const u8* run = d->indexed ? d->index_raw ? d->range[d->index_raw - 1u].p : eng_fetch_ptr(NULL, RSX_LOCATION_LOCAL, d->index_offset, d->count * 2u) : NULL;
+    if (d->indexed && !run) return NULL;
+    u32 refs = 0;
+    dc.n_cuts = 0;
+    for (u32 i = 0; i < d->count; i++) {
+        const u32 v = d->indexed ? (u32)(run[i * 2u] << 8 | run[i * 2u + 1u]) : d->first + i;
+        if (d->restart && v == 0xFFFFu) {
+            if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts, refs)) return NULL;
+            continue;
+        }
+        s_geo.occ[refs++] = v;
+    }
+    const u32 n = rsx_draw_engine_topology_index_count(prim, refs, dc.cuts, dc.n_cuts);
+    if (!n || !dc_reserve_indices(n)) return NULL;
+    rsx_draw_engine_write_topology_indices(prim, refs, dc.cuts, dc.n_cuts, s_geo.occ, g.indices);
+    *n_out = n;
+    return g.indices;
+}
+
 static void sink_end(void* user, const rsx_dispatch* r)
 {
 #ifdef RSX_DRAW_ENGINE_TEXTURE_DECODE_TEST
@@ -5680,15 +6742,36 @@ static void sink_end(void* user, const rsx_dispatch* r)
         if (!sc[2] || !sc[3]) return;
     }
 
+    const u64 turn_a = s_turn.on > 0 ? ENG_TICKS() : 0;
+    g_rsx_draws_asked = g_rsx_draws_asked + 1;
+    if (turn_a) { s_turn.asked++; for (u32 i = 0; i < dc.n_idx; i++) s_turn.refs += dc.idx[i].count; for (u32 i = 0; i < dc.n_arr; i++) s_turn.refs += dc.arr[i].count; }
     rsx_vertex_layout_plan layout;
     eng_vertex_layout(&layout);
 
     /* The converted-vertex cache (eng_vc_*): a hit supplies the vertices,
      * the index list and the draw counts without converting anything. */
-    const int vc_mode = eng_vc_mode();
+    rsx_be_inplace geo_d;
+    int geo = 0;                    /* 1: this draw is read in place; 2: converted as ever and checked; 3: could be, not this time */
+    u32 geo_why = 0;
+    u64 turn_l = turn_a;
+    if (eng_geo_mode() && s_geo.now && eng_geo_turn() && eng_rights_ok()) {
+        const u32 why = eng_geo_why(&layout, prim, &geo_d);
+        s_geo.n[why]++; geo_why = why;
+        if (why == GEO_OK || why == GEO_RAW) {
+            geo = !(s_geo.check == 1 || s_geo.chk) ? 1 : s_geo.every <= 1u || ++s_geo.pick % s_geo.every == 0u ? 2 : 3;
+            if (geo != 3) { __atomic_store_n(&s_inp_put, s_inp_put + 1u, __ATOMIC_RELEASE); eng_geo_late_draw(&geo_d); if (s_rights.mode == 2) eng_rights_draw(&geo_d, layout.count); }
+        }
+        if (s_turn.on <= 0) eng_geo_report();
+    }
+    /* The only step back in this function: from "the program is not there yet" below, with geo 0. Every name from here to that
+     * place gets its value again; nothing in between has drawn, bound or stored anything. */
+geo_todays_way:;
+    const int vc_mode = geo == 1 || geo == 2 || (s_geo.check == 1 && s_geo.mode) ? 0 : eng_vc_mode();
     u64 vc_k1 = 0, vc_k2 = 0;
     const int vc_keyed = vc_mode && eng_vc_key(&layout, prim, rebuild, &vc_k1, &vc_k2);
     const eng_vc_entry* vc_hit = vc_keyed ? eng_vc_find(vc_k1, vc_k2) : NULL;
+    static u32 vc_turn;                                     /* PS3RECOMP_ENG_VC_CHECK=N: every Nth hit, another one each frame */
+    const int vc_again = vc_mode == 2 || (s_vcw.check && vc_hit && (++vc_turn % (u32)s_vcw.check == 0u || s_vcw.mv_tick == s_vcw.tick));       /* a hit is converted all the same, and compared */
     if (vc_mode) {
         if (vc_hit) s_vc.hits++; else s_vc.misses++;
         if (!vc_keyed) s_vc.uncacheable++;
@@ -5700,7 +6783,11 @@ static void sink_end(void* user, const rsx_dispatch* r)
     u32 n_verts_drawn = 0;
     const u8* draw_verts = NULL;
     const u32* draw_indices = NULL;
-    if (vc_hit && vc_mode != 2) {
+    const u64 turn_b = turn_a ? ENG_TICKS() : 0;
+    s_turn.look += turn_b - turn_l;
+    if (geo == 1) {
+        n_draw = prim == 1u || geo_d.count >= 3u ? geo_d.count : 0u;      /* one or two points are a picture, one or two corners are not */
+    } else if (vc_hit && !vc_again) {
         indexed = vc_hit->indexed;
         n_draw = vc_hit->n_draw;
         n_verts_drawn = vc_hit->n_verts;
@@ -5720,6 +6807,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
         n_verts_drawn = dc.n_verts;
         draw_verts = dc.verts;
     }
+    if (turn_a) s_turn.conv += ENG_TICKS() - turn_b;
     if (!n_draw) return;
 
     rsx_be_render_state rs;
@@ -5745,6 +6833,12 @@ static void sink_end(void* user, const rsx_dispatch* r)
                                           &fp_hash);
     if (g_rsx_rtime_on) s_rtime_pipe += ENG_PTICKS() - tp0;
     if (!pipeline) return;
+    if (geo == 1 && s_geo.now == 1 && g.be->inplace_have
+        && !g.be->inplace_have(g.be->user, pipeline, prim == 1u ? RSX_TOPOLOGY_POINTS : prim == 6u ? RSX_TOPOLOGY_TRIANGLE_STRIP : RSX_TOPOLOGY_TRIANGLES, &geo_d)) {
+        geo = 0; s_geo.n[geo_why]--; s_geo.cold++;
+        if (turn_a) turn_l = ENG_TICKS();
+        goto geo_todays_way;
+    }
     if (fp_hash && eng_debug_fp(fp_hash, pipeline)) return;
     { /* RSX_ENGINE_FPCONST_FP=<hex>: the buffered constants of that fragment
        * program at its first 3 draws (diagnostic). */
@@ -5786,7 +6880,8 @@ static void sink_end(void* user, const rsx_dispatch* r)
     const u32 vtex_mask = sink_bind_vertex_textures(eng_vtex_mask(), vtextures,
                                                     vsamplers);
 
-    if (indexed && !(vc_hit && vc_mode != 2)) {
+    const u64 turn_c = turn_a ? ENG_TICKS() : 0;
+    if (indexed && !(vc_hit && !vc_again)) {
         if (!dc_reserve_indices(n_draw)) return;
         rsx_draw_engine_write_topology_indices(
             prim, dc.n_source_refs, dc.cuts, dc.n_cuts,
@@ -5794,13 +6889,10 @@ static void sink_end(void* user, const rsx_dispatch* r)
             g.indices);
         draw_indices = g.indices;
     }
-    if (vc_mode == 2 && vc_hit) {
+    if (vc_again && vc_hit) {
         /* verify: the conversion just made must equal the cached one */
-        const int same = vc_hit->indexed == indexed && vc_hit->n_draw == n_draw &&
-            vc_hit->n_verts == n_verts_drawn &&
-            vc_hit->vbytes == n_verts_drawn * layout.stride &&
-            !memcmp(vc_hit->verts, draw_verts, vc_hit->vbytes) &&
-            (!indexed || !memcmp(vc_hit->indices, draw_indices, (size_t)n_draw * 4u));
+        const int same = eng_vc_same(vc_hit, draw_verts, n_verts_drawn, layout.stride, draw_indices, n_draw, indexed);
+        s_vcw.checked++;
         if (!same) {
             static u32 said;
             s_vc.mism++;
@@ -5812,6 +6904,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
         eng_vc_store(vc_k1, vc_k2, &layout, draw_verts, n_verts_drawn,
                      draw_indices, n_draw, indexed);
     }
+    if (turn_a) s_turn.conv += ENG_TICKS() - turn_c;
 
     /* The transform constant block, then the viewport epilogue the vertex
      * program's tail multiplies by: RSX window coordinates mapped into the
@@ -5968,12 +7061,69 @@ static void sink_end(void* user, const rsx_dispatch* r)
     }
 
     const u32 uploaded = indexed ? n_verts_drawn : n_draw;
-    if (vc_hit && vc_mode != 2 && vc_hit->geo && g.be->draw_resident)
+    const u64 turn_d = turn_a ? ENG_TICKS() : 0, turn_w = g_rsx_vk_wait_qpc;
+    if (vc_hit && !vc_hit->geo) { s_vcw.copied++; s_vcw.copied_bytes += (u64)vc_hit->vbytes + (indexed ? (u64)n_draw * 4u : 0u); }
+    if (geo == 1) {
+        u32 n_list = 0;
+        const u32* list = s_geo.now == 2 && prim != 1u ? eng_geo_list(&geo_d, prim, &n_list) : NULL;
+        if (list || s_geo.now != 2 || prim == 1u)
+            g.be->draw_inplace(g.be->user, prim == 1u ? RSX_TOPOLOGY_POINTS : prim == 6u ? RSX_TOPOLOGY_TRIANGLE_STRIP : RSX_TOPOLOGY_TRIANGLES, &geo_d, list, n_list);
+        if (s_staged && s_late.on > 0) g.be->in_order(g.be->user, eng_geo_late_pass, s_late.n, 0);
+    } else if (vc_hit && vc_mode != 2 && vc_hit->geo && g.be->draw_resident)
         g.be->draw_resident(g.be->user, topology, vc_hit->vgeo, uploaded, layout.stride,
                             indexed ? vc_hit->igeo : 0u, indexed ? n_draw : 0u);
     else
         g.be->draw(g.be->user, topology, draw_verts, uploaded, layout.stride,
                    indexed ? draw_indices : NULL, indexed ? n_draw : 0);
+    if (turn_a) { s_turn.draw += ENG_TICKS() - turn_d; s_turn.wait_in += g_rsx_vk_wait_qpc - turn_w; s_turn.draws++; }
+    /* HS_GEO_WARM=1 (a timing run): in a turn that does not look at the draws a pipeline seen for the first time gets its
+     * in-place program too, so that the turns n do not stop for it later. Asked once a pipeline. Otherwise such a turn
+     * builds nothing of the in-place kind (flight 245 stood still for seconds as 5-1 came in): the first turn k or n that
+     * needs a program builds it, and the driver keeps it for the next start. */
+    if (s_turn.on > 0 && eng_geo_warm() == 2 && s_geo.mode && !s_geo.now && g.be->inplace_cold && g.be->warm_inplace && g.be->inplace_cold(g.be->user)) {
+        const u32 why = eng_geo_why(&layout, prim, &geo_d);
+        if (why == GEO_OK || why == GEO_RAW) geo = 4;
+    }
+    if (((geo >= 2 && s_geo.chk && eng_geo_warm()) || geo == 4) && g.be->warm_inplace)        /* the program a turn n will use for this draw */
+        g.be->warm_inplace(g.be->user, prim == 1u ? RSX_TOPOLOGY_POINTS : prim == 6u ? RSX_TOPOLOGY_TRIANGLE_STRIP : RSX_TOPOLOGY_TRIANGLES, &geo_d);
+    if (geo == 4) geo = 0;
+    if (geo == 2 && g.be->check_inplace) {
+        if (s_geo.cap_ids < dc.n_verts) {
+            u32* n = (u32*)realloc(s_geo.ids, (size_t)dc.n_verts * 4u);
+            if (n) { s_geo.ids = n; s_geo.cap_ids = dc.n_verts; }
+        }
+        if (s_geo.cap_ids >= dc.n_verts) {
+            for (u32 i = 0; i < dc.n_verts; i++) s_geo.ids[i] = dc.refs[i].vertex_id;
+            g.be->check_inplace(g.be->user, &geo_d, dc.verts, layout.stride, s_geo.ids, dc.n_verts);
+            if (s_staged && s_late.on > 0) g.be->in_order(g.be->user, eng_geo_late_pass, s_late.n, 0);
+        }
+    }
+    if (pd_bin_wanted(rs.color_mask)) {
+        pd_rec r; memset(&r, 0, sizeof r);
+        const int fresh = !(geo == 1 || (vc_hit && !vc_again));             /* the conversion was made above */
+        if (vc_hit && vc_hit->vptr && !fresh) r.used_hash = pd_hash(vc_hit->vptr, vc_hit->vbytes);
+        if (!fresh) { dc.n_refs = 0; dc.n_cuts = 0; dc.refs_remapped = 0; dc_fetch(&layout, rebuild); }     /* the list way leaves its own cuts behind */
+        const int ok = dc.fetch_ok && dc.n_verts;
+        r.magic = 0x44524157u; r.pass = s_pd.pass; r.draw = s_pd.draws - 1u; r.pipeline = pipeline; r.prim = prim;
+        r.refs = dc.n_source_refs; r.verts = ok ? dc.n_verts : 0u; r.stride = layout.stride;
+        r.occ = ok && dc.refs_remapped ? dc.n_source_refs : 0u; r.cuts = ok ? dc.n_cuts : 0u;
+        r.vp_bytes = ENG_VP_CB_BYTES; r.fp_bytes = fp_bytes; r.geo = (u32)geo; r.hit = vc_hit != NULL; r.tex_mask = tex_mask; r.vtex_mask = vtex_mask;
+        r.n_attr = layout.count; for (u32 i = 0; i < layout.count && i < 16u; i++) r.attrs[i] = layout.attrs[i];
+        for (u32 u = 0; u < 16u && u < RSX_BE_MAX_TEXTURES; u++) {
+            if (!(tex_mask & (1u << u))) { samplers[u] = (rsx_be_sampler_desc){ 0 }; continue; }
+            rsx_dsp_texture t; eng_get_texture(u, &t);
+            r.tex[u][0] = t.offset; r.tex[u][1] = t.format; r.tex[u][2] = t.width << 16 | t.height; r.tex[u][3] = t.location; r.handles[u] = textures[u];
+        }
+        r.sampler_hash = (u32)pd_hash(samplers, sizeof samplers); r.rs_hash = (u32)pd_hash(&rs, sizeof rs);
+        r.poly_en = rsx_dsp_reg(&g.rsx, M_POLY_OFFSET_FILL); r.poly_f = rsx_dsp_reg(&g.rsx, M_POLY_OFFSET_FACTOR); r.poly_b = rsx_dsp_reg(&g.rsx, M_POLY_OFFSET_BIAS);
+        r.stencil_ref = rsx_dsp_reg(&g.rsx, M_STENCIL_FUNC_REF); r.db_lo = rsx_dsp_reg(&g.rsx, M_DEPTH_BOUNDS_MIN); r.db_hi = rsx_dsp_reg(&g.rsx, M_DEPTH_BOUNDS_MAX);
+        eng_scissor_rect(&sf, g.surfaces[target].w, g.surfaces[target].h, r.scissor);
+        r.fp_hash = fp_hash;
+        fwrite(&r, sizeof r, 1, s_pd_bin); fwrite(vp_block, 1, r.vp_bytes, s_pd_bin); fwrite(g.fp_cb, 1, fp_bytes, s_pd_bin);
+        fwrite(dc.verts, r.stride, r.verts, s_pd_bin);
+        if (r.occ) fwrite(dc.ref_remap.occurrence_to_unique, 4, r.occ, s_pd_bin);
+        if (r.cuts) fwrite(dc.cuts, 4, r.cuts, s_pd_bin);
+    }
     /* Counted only when the draw ran the guest's OWN programs, which is what
      * the test hook means: a draw through the built-in pair is a draw, not
      * evidence that the decompile-translate-compile path worked. */
@@ -6143,9 +7293,12 @@ static void eng_present(u32 buffer_id)
     g.be->present(g.be->user, g.surfaces[target].handle);
     g.frames++;
     eng_rfix_tick();
+    eng_rcuts_tick();
     if (s_rw.mode > 0 && s_rw.soft) vm_swatch_service();    /* marks off the pages a write was noted on */
     eng_plain_frame();
     eng_tex_once_frame();
+    eng_vcw_frame();
+    eng_turns_frame();
     eng_texw_frame();
     g.pass_serial++;    /* a frame ends every pass: no copy is shared into the next */
     s_dbz_pass_key = 0;   /* a present ends the pass (eng_dbz_pass_note) */

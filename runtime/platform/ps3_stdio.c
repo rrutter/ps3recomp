@@ -44,6 +44,13 @@ static DWORD WINAPI ps3_stdio_flusher(LPVOID arg)
         if (__atomic_load_n(&s_stop, __ATOMIC_ACQUIRE)) return 0;
         long want = __atomic_load_n(&s_flush_req, __ATOMIC_ACQUIRE);
         fflush(stdout);
+#ifndef _WIN32
+        {   /* PS3_TEST_SLOW_LOG_MS=<n> (test tool): each write keeps the log's lock n ms longer, as the PS5's USB drive can */
+            static int s_slow = -1;
+            if (s_slow < 0) { const char* e = getenv("PS3_TEST_SLOW_LOG_MS"); s_slow = e ? atoi(e) : 0; }
+            if (s_slow > 0) { flockfile(stderr); fflush(stderr); Sleep((DWORD)s_slow); funlockfile(stderr); }
+        }
+#endif
         fflush(stderr);
         __atomic_store_n(&s_flush_done, want, __ATOMIC_RELEASE);
     }

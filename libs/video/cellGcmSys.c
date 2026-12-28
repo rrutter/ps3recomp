@@ -126,6 +126,10 @@ static volatile int s_flip_pending = 0;
  * executes it; until the drain reaches the marker, the flip has not happened,
  * however many vblanks go by. */
 static volatile u32 s_fifo_flips_queued = 0, s_fifo_flips_reached = 0;
+/* Measuring only: the port may stamp the start of the frame the title is building (g_gcm_frame_stamp, 0 = never); the stamp travels with
+ * the frame's flip and stands in g_gcm_flip_stamp when the drain has reached that flip. */
+volatile long long g_gcm_frame_stamp, g_gcm_flip_stamp;
+static long long s_frame_stamp[16];
 static u32 s_fifo_flips_completed = 0;   /* reached count at the last completion */
 /* A flip requested outside the command stream (cellGcmSetFlipCommand, or a
  * 0xFEAD word the drain met), not completed yet. */
@@ -806,10 +810,13 @@ u32 cellGcmGetCurrentField(void)
 }
 
 /* NID: 0xA53D12AE */
+/* A port may listen (its fight recorder): file opens, flip mode, controller 1's words 2..23 as they go to the game. NULL = nobody. */
+void (*volatile g_fight_open)(const char*); void (*volatile g_fight_flipmode)(unsigned); void (*volatile g_fight_pad)(unsigned short*);
 void cellGcmSetFlipMode(u32 mode)
 {
     printf("[cellGcmSys] SetFlipMode(mode=%u)\n", mode);
     s_flip_mode = mode;
+    { void (*f)(unsigned) = g_fight_flipmode; if (f) f(mode); }
 }
 
 void ppu_gcm_pump(void);                              /* below */
@@ -962,6 +969,9 @@ static int s_flip_done_any;
 static u64 s_flip_done_ns;
 static unsigned long long s_flip_adaptive_completions;
 static u64 (*s_flip_clock)(void) = get_timestamp_ns;   /* tests substitute it */
+/* The game's frames: flips completed (adaptive pacing). Presents can be more: some pictures are presented twice. */
+unsigned long long cellGcm_flips_completed(void) { return s_flip_adaptive_completions; }
+unsigned long long cellGcm_flip_completions(void) { return s_flip_adaptive_completions; }
 static int gcm_flip_adaptive(void)
 {
     if (s_flip_pacing < 0) {
@@ -972,6 +982,22 @@ static int gcm_flip_adaptive(void)
     }
     return s_flip_pacing;
 }
+/* PS3RECOMP_GCM_FLIP_CARRY=1 (opt-in): the poll that completes a flip comes a
+ * little after the flip was due (a 1 ms sleep, a drain). Counting the next
+ * period from that late poll adds every delay up: a title with time to spare
+ * runs at about 56 a second instead of 60. With the switch the next period
+ * counts from when this flip was DUE, as long as it was less than one period
+ * late; a frame that missed its period starts a new count from now. */
+volatile int g_gcm_flip_carry_off;   /* the host switches it in turns (HS_PRESENT_ONCE_AB): 1 = as without the switch */
+static u64 gcm_flip_done_mark(u64 now)
+{
+    static int set = -1;
+    if (set < 0) { const char* e = getenv("PS3RECOMP_GCM_FLIP_CARRY"); set = e && atoi(e) > 0;
+                  if (set) fprintf(stderr, "[flip pacing] carry: the next period counts from when a flip was due\n"); }
+    const int on = set && !g_gcm_flip_carry_off;
+    const u64 due = s_flip_done_ns + gcm_flip_period_ns();
+    return on && s_flip_done_any && now >= due && now - due < gcm_flip_period_ns() ? due : now;
+}
 static void gcm_flip_adaptive_poll(void)
 {
     if (!gcm_flip_adaptive()) return;
@@ -979,7 +1005,7 @@ static void gcm_flip_adaptive_poll(void)
     FLIP_LOCK();
     const int due = !s_flip_done_any || now - s_flip_done_ns >= gcm_flip_period_ns();
     const int complete = due && s_flip_status == CELL_GCM_FLIP_STATUS_WAITING && gcm_flip_executed_take();
-    if (complete) { s_flip_tick_seq = GCM_FLIP_DONE_SEQ(); s_flip_done_ns = now; s_flip_done_any = 1; }
+    if (complete) { s_flip_tick_seq = GCM_FLIP_DONE_SEQ(); s_flip_done_ns = gcm_flip_done_mark(now); s_flip_done_any = 1; }
     FLIP_UNLOCK();
     if (!complete) return;
     GCM_PENDING_SET(2);
@@ -1848,6 +1874,53 @@ int cellGcm_take_flip_pending_synced(void)
 static u32 s_ref_q[GCM_REF_QLEN];
 static volatile u32 s_ref_qhead = 0, s_ref_qtail = 0;   /* single producer+consumer: the ticker */
 
+/* GCM_CMD_CENSUS=1 (diagnostic, PC): how much of a frame's command stream is the frame before over again.
+ * Per method packet: its words against what was read at the same IO address in this or the previous frame,
+ * and, cut at every draw's end, the hash of the packets since the draw before against the previous frame's
+ * hashes at any address. Counted apart for packets reached by a CALL and for vertex constants. */
+static void gcm_cmd_census(u32 off, const u8* p, u32 words, u32 method, int called)
+{
+    enum { IO_WORDS = 1u << 26, HN = 1u << 17 };       /* 256 MB of IO space */
+    static u32 *was, *stamp, *hv[2]; static u32 frame, first, segw; static u64 seg = 1469598103934665603ull;
+    static u64 all, same, call, call_same, vc, vc_same, segs, segs_hit, seg_words, seg_hit_words;
+    if (!was) { was = calloc(IO_WORDS, 4); stamp = calloc(IO_WORDS, 4); hv[0] = calloc(HN, 4); hv[1] = calloc(HN, 4);
+                if (!was || !stamp || !hv[0] || !hv[1]) abort(); frame = first = (u32)cellGcm_flip_request_count() + 2u; }
+    const u32 now = (u32)cellGcm_flip_request_count() + 2u;
+    if (now != frame) {
+        if (now - first >= 600u) {
+            const double f = (double)(now - first), kb = 256.0;
+            fprintf(stderr, "[cmd-census] per frame: %.0f KB of commands, %.1f%% as at the same address a frame ago; reached by CALL %.0f KB (%.1f%% same); "
+                            "vertex constants %.0f KB (%.1f%% same); draws %.0f, %.1f%% with all their packets equal to some draw of the frame before (%.1f%% of the bytes)\n",
+                    all / f / kb, all ? 100.0 * same / all : 0, call / f / kb, call ? 100.0 * call_same / call : 0,
+                    vc / f / kb, vc ? 100.0 * vc_same / vc : 0, segs / f, segs ? 100.0 * segs_hit / segs : 0,
+                    seg_words ? 100.0 * seg_hit_words / seg_words : 0);
+            all = same = call = call_same = vc = vc_same = segs = segs_hit = seg_words = seg_hit_words = 0; first = now;
+        }
+        u32* h = hv[0]; hv[0] = hv[1]; hv[1] = h; memset(hv[1], 0, HN * 4u); frame = now;
+    }
+    const int is_vc = method >= 0x1EFCu && method < 0x2000u;
+    u32 eq = 0;
+    for (u32 i = 0; i < words; i++) {
+        u32 w; memcpy(&w, p + i * 4u, 4);
+        const u32 x = (off / 4u + i) & (IO_WORDS - 1u);
+        if (was[x] == w && stamp[x] + 1u >= now) eq++;
+        was[x] = w; stamp[x] = now;
+        seg = (seg ^ w) * 1099511628211ull; seg ^= seg >> 29;
+    }
+    all += words; same += eq; segw += words;
+    if (called) { call += words; call_same += eq; }
+    if (is_vc) { vc += words; vc_same += eq; }
+    if (method == 0x1808u && words == 2u && p[7] == 0) {        /* BEGIN_END 0: the draw is complete */
+        const u32 k = (u32)(seg >> 32) | 1u; u32 s = (u32)seg & (HN - 1u), n;
+        for (n = 0; n < 64u && hv[0][(s + n) & (HN - 1u)] && hv[0][(s + n) & (HN - 1u)] != k; n++) { }
+        segs++; seg_words += segw;
+        if (hv[0][(s + n) & (HN - 1u)] == k) { segs_hit++; seg_hit_words += segw; }
+        for (n = 0; n < 64u && hv[1][(s + n) & (HN - 1u)] && hv[1][(s + n) & (HN - 1u)] != k; n++) { }
+        hv[1][(s + n) & (HN - 1u)] = k;
+        seg = 1469598103934665603ull; segw = 0;
+    }
+}
+
 /* A JUMP/CALL whose target has no IO mapping must not be taken. Taking one
  * teleports the walker into unmapped space, where it can never reach `put`
  * again: the FIFO silently stops being processed, no fences are published, and
@@ -2198,6 +2271,7 @@ static void gcm_walker_wake(void)
     void (*wake)(void) = __atomic_load_n(&s_gcm_walker_wake_fn, __ATOMIC_ACQUIRE);
     if (wake) wake();
 }
+void hs_geo_guard_wake(void) { gcm_walker_wake(); }     /* port/ext/hs_geo_guard.cpp */
 
 /* PS3RECOMP_GCM_PPU_PUT_KICK=1 (default off; read once): a PPU store to the
  * control register's put word wakes the FIFO walker. libgcm's flush is inlined
@@ -2419,7 +2493,7 @@ void gcm_rsx_turn_mark(const char* tag, int was_on, unsigned frames, unsigned lo
 /* Per-second first-time shader work, printed with [fps] by the port: guest
  * shaders translated to SPIR-V (a glslang run, not a cache hit) and engine
  * pipelines created (a driver compile). */
-volatile unsigned long long g_rsx_spirv_translations, g_rsx_pipelines_created;
+volatile unsigned long long g_rsx_spirv_translations, g_rsx_pipelines_created, g_rsx_pipelines_ns;   /* _ns: time inside the driver's pipeline creation */
 /* Bumped wherever guest memory the RSX reads may have changed under it: each
  * walk start (the game wrote before publishing put), each semaphore acquire
  * (a producer released it after writing), every non-3D method (2D / copy
@@ -2439,6 +2513,7 @@ void cellGcm_rsx_process_fifo(void)
     s_walk_t0 = busy_t0; s_walk_in = 1;
     g_rsx_sync_epoch++;
     gcm_rsx_process_fifo_unlocked();
+    { extern void rsx_draw_engine_serve_gpu(void); rsx_draw_engine_serve_gpu(); }
     g_rsx_sync_epoch++;
     { LARGE_INTEGER busy_t1; QueryPerformanceCounter(&busy_t1);
       s_walk_in = 0;
@@ -2532,6 +2607,7 @@ static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live, u3
     /* NV406E_SET_REFERENCE: queue the fence value for PACED
      * publication (gcm_ref_publish below) instead of letting a
      * later fence in the same batch overwrite it. */
+    if (m == 0x50) { extern void rsx_draw_engine_note_ref(u32); rsx_draw_engine_note_ref(g_rsx_last_reference); }
     if (m == 0x50) gcm_ref_push_at(g_rsx_last_reference, s_fifo_getoff);
     /* NV4097_GET_REPORT: (type << 24) | offset into the report
      * area. Sample counts are not measured, so a ZPASS query
@@ -2869,7 +2945,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 s_flip_request_count++;
                 /* Not past `queued`: a resync may already have written off
                  * this flip. */
-                if (s_fifo_flips_reached != s_fifo_flips_queued) s_fifo_flips_reached++;
+                if (s_fifo_flips_reached != s_fifo_flips_queued) { g_gcm_flip_stamp = s_frame_stamp[s_fifo_flips_reached & 15u]; s_fifo_flips_reached++; }
             } else {
                 cellGcmSetFlipCommand(w & 0xFFu);
             }
@@ -3075,6 +3151,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 s_fifo_getoff += 4 + count * 4;
                 continue;
             }
+            { static int cc = -1; if (cc < 0) { const char* e = getenv("GCM_CMD_CENSUS"); cc = e ? atoi(e) : 0; }
+              if (cc) { const u32 cea = gcm_io2ea(s_fifo_getoff);
+                        if (cea && (s_fifo_getoff >> 20) == ((s_fifo_getoff + count * 4) >> 20))
+                            gcm_cmd_census(s_fifo_getoff, vm_base + cea, count + 1u, method, s_fifo_calloff != 0); } }
             /* RSX_UPLOAD_RUN=0: the draw engine takes transform-program/constant
              * runs word by word again (rsx_dispatch_upload_run does them in bulk) */
             static int s_upload_run = -1;
@@ -3827,6 +3907,7 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
     if (gcm_ea2io(cur) == 0xFFFFFFFFu) return 0;
     vm_write32(cur, GCM_FLIP_MARKER | bufferId);
     s_fifo_flip_req[s_fifo_flips_queued & 15u] = s_flip_req_seq + 1;   /* the request this call makes next */
+    s_frame_stamp[s_fifo_flips_queued & 15u] = g_gcm_frame_stamp;
     s_fifo_flips_queued++;
     /* Wrap here, on the guest thread, once the ring is nearly used -- what the
      * SDK's buffer-full callback does. Otherwise the drain thread recycles it

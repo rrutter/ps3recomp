@@ -25,6 +25,17 @@
 #ifndef SPU_COHERENCY_H
 #define SPU_COHERENCY_H
 
+/* one turn of waiting for a lock whose holder may print: give up the CPU (PS5: equal priorities take no turns, flight 216) */
+#if defined(_WIN32)
+#  ifdef __cplusplus
+extern "C"
+#  endif
+__declspec(dllimport) int __stdcall SwitchToThread(void);
+#  define SPU_GIVE_CPU() ((void)SwitchToThread())
+#else
+#  include <sched.h>
+#  define SPU_GIVE_CPU() ((void)sched_yield())
+#endif
 #include "spu_context.h"
 /* A port may record what happens to a range of lock lines (first word of each 256-byte step): kind 1 = an SPU's PUTLLC went through (called
  * under the lock-line lock), 2 = a PPU store-conditional went through, 3 = an event push (ea = data2 >> 32, oldw = data2, neww = data1),

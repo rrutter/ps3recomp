@@ -554,7 +554,7 @@ class NIDDatabase:
         Expected format: { "module_name": { "function_name": "0xNID", ... }, ... }
         or a flat list: [ {"module": "...", "name": "...", "nid": "0x..."}, ... ]
         """
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
 
         count = 0
@@ -582,7 +582,7 @@ class NIDDatabase:
             for nid, name in sorted(entries, key=lambda x: x[1]):
                 mod_dict[name] = f"0x{nid:08X}"
             out[module] = mod_dict
-        with open(path, "w") as f:
+        with open(path, "w", encoding="utf-8") as f:
             json.dump(out, f, indent=2)
 
     # ---- lookup ----
@@ -712,7 +712,7 @@ def main() -> None:
         return
 
     if args.batch:
-        with open(args.batch) as f:
+        with open(args.batch, encoding="utf-8") as f:
             nid_strs = [line.strip() for line in f if line.strip()]
         nids = [int(s, 0) for s in nid_strs]
         results = db.resolve_nids(nids)

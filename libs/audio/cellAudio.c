@@ -196,6 +196,7 @@ static pthread_cond_t  s_poll_cv = PTHREAD_COND_INITIALIZER;
 #define poll_unlock() pthread_mutex_unlock(&s_poll_lock)
 #endif
 extern int (*g_usleep_audio_poll)(uint64_t usec);   /* sys_timer.c */
+extern volatile unsigned g_stats_turn;               /* spu_workload.c */
 
 /* The mix thread, after each block it consumed. */
 static void audio_poll_tick(void)
@@ -864,9 +865,13 @@ static void* audio_mix_thread_func(void* arg)
     audio_pace_init(&pacer, now_ns);
 
     unsigned long blocks = 0; float peak = 0.0f;
+    uint64_t due_ns = 0, late_max = 0; unsigned late_1ms = 0, late_3ms = 0;   /* AUDIO_RATE: how late this thread wakes */
     while (s_mix_thread_running) {
         clock_gettime(CLOCK_MONOTONIC, &clock);
         now_ns = (uint64_t)clock.tv_sec * ns_per_second + (uint64_t)clock.tv_nsec;
+
+        if (due_ns) { const uint64_t l = now_ns > due_ns ? now_ns - due_ns : 0; due_ns = 0;
+            if (l > late_max) late_max = l; late_1ms += l > 1000000ull; late_3ms += l > 3000000ull; }
 
         /* room() answers -1 while no device is open; the queue only guards the
          * drift of a device that is. */
@@ -877,6 +882,7 @@ static void* audio_mix_thread_func(void* arg)
         const audio_pace_decision dec = audio_pace_decide(&pacer, now_ns, queued_blocks, has_device != 0);
 
         if (dec.action == AUDIO_PACE_ACTION_SLEEP) {
+            due_ns = dec.deadline_ns;
 #if defined(__linux__)
             const struct timespec deadline = { (time_t)(dec.deadline_ns / ns_per_second),
                                                (long)(dec.deadline_ns % ns_per_second) };
@@ -908,15 +914,19 @@ static void* audio_mix_thread_func(void* arg)
             { int nz = 0; for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) if (s_mix_buffer[i] != 0.0f) { nz = 1; break; }
               if (!nz) z++; }
             if (!t0) t0 = now_ns;
-            if (now_ns - t0 >= 5ull * ns_per_second) {
+            static unsigned turn; const unsigned tn = g_stats_turn;
+            if (tn ? tn != turn : now_ns - t0 >= 5ull * ns_per_second) {
+                if (tn) fprintf(stderr, "[audio-rate] turn %u closed, %.2f s\n", turn, (double)(now_ns - t0) / 1e9);
+                turn = tn;
 #if !AUDIO_BACKEND_SDL2 && !AUDIO_BACKEND_WASAPI
                 const unsigned short_frames = __atomic_exchange_n(&s_host_short, 0u, __ATOMIC_RELAXED);
 #else
                 const unsigned short_frames = 0;
 #endif
-                fprintf(stderr, "[audio-rate] %.1f blocks/s (real time 187.5), silent %.1f%%, holes %u+%u, host short %u frames\n",
+                fprintf(stderr, "[audio-rate] %.1f blocks/s (real time 187.5), silent %.1f%%, holes %u+%u, host short %u frames, output thread woke late: most %.2f ms, over 1 ms %u, over 3 ms %u\n",
                         n * 1e9 / (double)(now_ns - t0), n ? 100.0 * z / n : 0.0,
-                        g_audio_holes[0], g_audio_holes[1], short_frames);
+                        g_audio_holes[0], g_audio_holes[1], short_frames, late_max / 1e6, late_1ms, late_3ms);
+                late_max = 0; late_1ms = late_3ms = 0;
                 g_audio_holes[0] = g_audio_holes[1] = 0;
                 n = z = 0; t0 = now_ns;
             } } }

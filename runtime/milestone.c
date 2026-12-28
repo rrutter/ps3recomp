@@ -72,13 +72,22 @@ static void ms_maybe_counts_locked(void);
 
 /* ------------------------------------------------------------------------- */
 
+#if defined(_WIN32)
+__declspec(dllimport) int __stdcall SwitchToThread(void);
+#  define MS_GIVE_CPU() ((void)SwitchToThread())
+#else
+#  include <sched.h>
+#  define MS_GIVE_CPU() ((void)sched_yield())
+#endif
 static void ms_lock(void)
 {
     while (__atomic_exchange_n(&g_lock, 1, __ATOMIC_ACQUIRE)) {
         /* Contention here is inserts racing inserts: bounded, brief, and only
          * during bring-up while keys are still new. A spin costs less than
          * dragging a platform mutex into a module whose whole job is to not
-         * perturb guest thread timing. */
+         * perturb guest thread timing. The holder may print, so a waiter
+         * gives up its CPU (PS5: equal priorities take no turns). */
+        MS_GIVE_CPU();
     }
 }
 

@@ -1,0 +1,7 @@
+#version 450
+// HS_GPU_PROBE: a shader reads a storage buffer (the game's own memory, imported) and writes what it read to another.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer I { uint v[]; } i_;
+layout(std430, binding = 1) writeonly buffer O { uint v[]; } o_;
+layout(push_constant) uniform PC { uint first; uint n; } pc;
+void main() { uint k = gl_GlobalInvocationID.x; if (k < pc.n) o_.v[k] = i_.v[pc.first + k]; }

@@ -1418,7 +1418,7 @@ def main() -> None:
         base = args.base
 
         if args.functions:
-            with open(args.functions) as f:
+            with open(args.functions, encoding="utf-8") as f:
                 flist = json.load(f)
             bounds = [(int(str(e["start"]), 0), int(str(e["end"]), 0))
                       for e in flist]
@@ -1540,9 +1540,9 @@ def main() -> None:
     os.makedirs(args.output, exist_ok=True)
     hp = os.path.join(args.output, args.header_name)
     sp = os.path.join(args.output, args.source_name)
-    with open(hp, "w") as f:
+    with open(hp, "w", encoding="utf-8") as f:
         f.write(lifter.emit_header())
-    with open(sp, "w") as f:
+    with open(sp, "w", encoding="utf-8") as f:
         f.write(lifter.emit_source(args.header_name))
 
     if args.report:

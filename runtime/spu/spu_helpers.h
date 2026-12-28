@@ -1250,9 +1250,12 @@ SPU__X4_SLOW u128 spu__x4_fma_fix(u128 r, __m128i ok, u128 a, u128 b, u128 c, ui
 #include <stdlib.h>
 #if defined(_WIN32)
 #  define SPU_FF_SHARED __declspec(selectany)
-#  define SPU_FF_TLS    __declspec(thread)
 #else
 #  define SPU_FF_SHARED __attribute__((weak))
+#endif
+#if defined(_MSC_VER)   /* not _WIN32: MinGW ignores __declspec(thread) */
+#  define SPU_FF_TLS    __declspec(thread)
+#else
 #  define SPU_FF_TLS    __thread
 #endif
 SPU_FF_SHARED int g_spu_fastfloat = -1;

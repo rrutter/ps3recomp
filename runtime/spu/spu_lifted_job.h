@@ -19,6 +19,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stddef.h>
 
 void spu_mfc_release(spu_context* ctx);   /* spu_channels.c */
 
@@ -164,6 +165,13 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
 {
     if (!entry) return -1;
     spu_context ctx;
+    const int direct = spurs_task_abi == 2 && local_store;   /* run in local_store itself (SPU_TASK_LS_DIRECT) */
+    if (direct) {                                            /* spu_context_init without the 256 KB nobody will use */
+        const size_t at = offsetof(spu_context, ls_store), behind = at + sizeof ctx.ls_store;
+        memset(&ctx, 0, at);
+        memset((uint8_t*)&ctx + behind, 0, sizeof ctx - behind);
+        ctx.ls = local_store; ctx.status = SPU_STATUS_STOPPED;
+    } else
     spu_context_init(&ctx, 0);
     { static int s_cl = -1;
       if (s_cl < 0) s_cl = getenv("SPU_CTX_LOG") ? 1 : 0;
@@ -193,7 +201,7 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
      * this it is 0 from spu_context_init, so the first `r1 -= frame` wraps
      * negative -> garbage stack -> null function pointers -> branch to LS 0. */
     ctx.gpr[1]._u32[0] = SPU_LS_SIZE - 0x10;   /* 0x3FFF0 for a 256KB LS */
-    if (local_store) memcpy(ctx.ls, local_store, SPU_LS_SIZE);  /* job's LS in */
+    if (local_store && !direct) memcpy(ctx.ls, local_store, SPU_LS_SIZE);  /* job's LS in */
     /* A SpursTasksetContext at LS 0x2700 (built by spurs_pm_build_context) writes
      * syscallAddr=0xA70 at STC_SYSCALL_ADDR (0x27C4). That sentinel means "this is
      * a generic SPURS taskset task" (LBP's audio SPEEX/MultiStream tasks) -- flOw
@@ -339,7 +347,7 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
     spu_mfc_release(&ctx);
     spu_coh_unregister(&ctx);
     spu_mfc_release(&ctx);   /* or its MFC slot leaks and later SPUs share one engine */
-    if (local_store) memcpy(local_store, ctx.ls, SPU_LS_SIZE);  /* LS back out */
+    if (local_store && !direct) memcpy(local_store, ctx.ls, SPU_LS_SIZE);  /* LS back out */
     return 0;
 }
 

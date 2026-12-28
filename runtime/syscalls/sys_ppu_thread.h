@@ -41,7 +41,14 @@ typedef void (*ppu_thread_entry_fn)(ppu_context* ctx);
 
 /* Internal thread descriptor */
 typedef struct ppu_thread_info {
-    int          state;
+    /* ctx begins 16 bytes into a 64-byte line in every slot: reserve_addr (0x438), which other threads read at each of their store-conditionals,
+     * then starts a line without cr / lr / ctr / xer / cia (0x400..0x42F), which the thread writes all the time (see ppu_loader.cpp, ppu_resv_break_self) */
+#if defined(__cplusplus)
+    alignas(64) int state;
+#else
+    _Alignas(64) int state;
+#endif
+    int          pad_line[3];
     ppu_context  ctx;
     char         name[64];
     int32_t      priority;

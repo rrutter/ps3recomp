@@ -15,6 +15,8 @@
 #include <string.h>
 
 extern uint8_t* vm_base;
+void (*ps3_mfc_put_hook)(const void*, int, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const void*);   /* before every write of a task or job into game memory: the same, and the bytes (test builds) */
+void (*ps3_mfc_reject_hook)(const void*, int, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);   /* every refused transfer: context, image, pc, cmd, lsa, ea, size */
 
 typedef struct { uint32_t pc, cmd, lsa, ea, size; } spu_trap_ent;
 #define TRAP_N 128

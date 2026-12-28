@@ -85,9 +85,9 @@ def probe(cmd, tmp, code):
 
 
 def main():
-    mingw = shutil.which('x86_64-w64-mingw32-gcc')
+    mingw = os.environ.get('MINGW_CC') or shutil.which('x86_64-w64-mingw32-gcc')   # MINGW_CC: llvm-mingw's clang will do
     if mingw:
-        cmd, how = [mingw], 'x86_64-w64-mingw32-gcc'
+        cmd, how = [mingw], os.path.basename(mingw)
     else:
         if os.name == 'nt' or sys.platform == 'darwin':
             print(f'SKIP: no x86_64-w64-mingw32-gcc, and the host-compiler emulation needs an ELF host '

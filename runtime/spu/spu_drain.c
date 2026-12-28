@@ -6,6 +6,7 @@
  * functions (not macros) means the SPU_DRAIN/SPU_RET call sites are already in
  * place -- later milestones only replace the bodies. */
 #include "spu_context.h"
+#include "spu_self.h"
 #include "spu_lockstep.h"
 #include <setjmp.h>
 /* setjmp/longjmp also save and restore the signal mask on POSIX: one

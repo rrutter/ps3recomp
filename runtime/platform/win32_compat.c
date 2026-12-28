@@ -1491,6 +1491,8 @@ static size_t page_size(void)
     return v > 0 ? (size_t)v : 4096u;
 }
 
+void ps3_gpu_range_note(const void* host, size_t bytes, int prot, const char* who);   /* spu_vm_pagemap.c */
+void ps3_gpu_range_did(const void* host, int rc, int err);
 LPVOID VirtualAlloc(LPVOID address, SIZE_T size, DWORD type, DWORD protect)
 {
     if (size == 0) { SetLastError(ERROR_INVALID_PARAMETER); return NULL; }
@@ -1534,7 +1536,9 @@ LPVOID VirtualAlloc(LPVOID address, SIZE_T size, DWORD type, DWORD protect)
     if (type & MEM_COMMIT) {
         if (!address) { SetLastError(ERROR_INVALID_PARAMETER); return NULL; }
         vm_watch_forget_host((const void*)a0, sz, (prot & PROT_WRITE) != 0);
-        if (mprotect((void*)a0, sz, prot) != 0) { SetLastError(ERROR_INVALID_PARAMETER); return NULL; }
+        ps3_gpu_range_note((const void*)a0, sz, prot, "VirtualAlloc(commit)");
+        { const int rc = mprotect((void*)a0, sz, prot); ps3_gpu_range_did((const void*)a0, rc, errno);
+          if (rc != 0) { SetLastError(ERROR_INVALID_PARAMETER); return NULL; } }
         return (LPVOID)a0;
     }
     SetLastError(ERROR_INVALID_PARAMETER);
@@ -1584,6 +1588,7 @@ BOOL VirtualFree(LPVOID address, SIZE_T size, DWORD type)
         for (int i = 0; i < VA_REGIONS; i++) {
             if (s_regions[i].base == address && s_regions[i].base) {
                 vm_watch_forget_host(s_regions[i].base, s_regions[i].size, 0);
+                ps3_gpu_range_note(s_regions[i].base, s_regions[i].size, 0, "VirtualFree(release)");
                 munmap(s_regions[i].base, s_regions[i].size);
                 s_regions[i].base = NULL; s_regions[i].size = 0; s_regions[i].protect = 0;
                 ok = TRUE;
@@ -1598,6 +1603,7 @@ BOOL VirtualFree(LPVOID address, SIZE_T size, DWORD type)
         uintptr_t a0 = (uintptr_t)address & ~(pg - 1);
         size_t    sz = (((uintptr_t)address + size + pg - 1) & ~(pg - 1)) - a0;
         vm_watch_forget_host((const void*)a0, sz, 0);
+        ps3_gpu_range_note((const void*)a0, sz, 0, "VirtualFree(decommit)");
         if (mprotect((void*)a0, sz, PROT_NONE) != 0) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
         madvise((void*)a0, sz, MADV_DONTNEED);
         return TRUE;
@@ -1613,6 +1619,7 @@ BOOL VirtualProtect(LPVOID address, SIZE_T size, DWORD protect, DWORD* old)
     size_t    sz = (((uintptr_t)address + size + pg - 1) & ~(pg - 1)) - a0;
     if (old) *old = PAGE_READWRITE;
     vm_watch_forget_host((const void*)a0, sz, (prot_of(protect) & PROT_WRITE) != 0);
+    ps3_gpu_range_note((const void*)a0, sz, prot_of(protect), "VirtualProtect");
     if (mprotect((void*)a0, sz, prot_of(protect)) != 0) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }

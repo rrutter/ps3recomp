@@ -81,6 +81,7 @@ static vm_preserve_stats_t s_pstats;
 
 #if defined(__PROSPERO__)
 int32_t sceKernelMprotect(const void* address, size_t length, int protection);
+void ps3_gpu_range_note(const void* host, size_t bytes, int prot, const char* who);   /* spu_vm_pagemap.c */
 #endif
 static uintptr_t host_of(uint64_t ea) { return (uintptr_t)vm_base + (uintptr_t)ea; }
 
@@ -95,6 +96,7 @@ static int protect(size_t first, size_t count, int writable)
     /* The PS5: guest memory is direct memory in a platform virtual range, which
      * libc's mprotect refuses (vm.h); the kernel's own call changes it, in
      * 16 KiB pages. 1 = CPU read, 2 = CPU write. */
+    ps3_gpu_range_note(at, bytes, writable ? 3 : 1, "write watch");
     return sceKernelMprotect(at, bytes, writable ? 0x3 : 0x1) == 0 ? 0 : -1;
 #else
     return mprotect(at, bytes, writable ? (PROT_READ | PROT_WRITE) : PROT_READ);
@@ -183,7 +185,7 @@ static void wait_not_busy(size_t p)
     }
 }
 
-#ifdef _WIN32
+#if defined(_MSC_VER)
 static __declspec(thread) uintptr_t t_last_fault;
 static __declspec(thread) unsigned t_retries;
 #else

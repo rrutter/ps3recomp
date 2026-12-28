@@ -12,6 +12,7 @@
  */
 
 #include <stdlib.h>
+#include "../platform/freeze_watch.h"   /* ps3_rep */
 #include <string.h>
 #include "spu_coherency.h"
 #include "spu_coh_bitmap.h"
@@ -174,6 +175,7 @@ static inline void spu_coh_prefetch_holder(unsigned i)
 static spu_coh_watch* s_coh_watches;
 
 unsigned long g_spu_lr_raise = 0;
+unsigned long g_spu_coh_notes;   /* write notices so far (lock-line lock held) */
 
 /* ===========================================================================
  * Live holder counts (PS3RECOMP_SPU_LIVE_HOLDERS=1, default off)
@@ -217,7 +219,7 @@ int spu_coh_live_enabled(void)
     int on = __atomic_load_n(&s_coh_live_on, __ATOMIC_RELAXED);
     if (__builtin_expect(on < 0, 0)) {
         const char* e = getenv("PS3RECOMP_SPU_LIVE_HOLDERS");
-        on = e && e[0] == '1' && !e[1];
+        on = e && (e[0] == '1' || e[0] == '2') && !e[1] ? e[0] - '0' : 0;
         __atomic_store_n(&s_coh_live_on, on, __ATOMIC_RELAXED);
         if (on) { fprintf(stderr, "[spu-coh] live reservation holder counts on\n"); fflush(stderr); }
     }
@@ -247,12 +249,50 @@ static void spu_coh_live_begin(spu_context* c, uint32_t ea)
     c->coh_live_line = line;
     c->coh_live_counted = 1;
 }
+/* The same without the lock-line lock (spu_coh_reserve_fast): the old line's count is handed back and taken off only once the
+ * reservation has moved. Taken off first, a notifier could find the old line's count at zero while this context still showed as
+ * holding it (seen by the =2 check: 2 in 16 million). */
+static uint32_t* spu_coh_live_move(spu_context* c, uint32_t ea)
+{
+    if (!c || spu_coh_live_enabled() <= 0) return NULL;
+    const uint32_t line = ea & ~127u;
+    if (c->coh_live_counted && c->coh_live_line == line) return NULL;
+    uint32_t* const old = c->coh_live_counted ? spu_coh_live_slot(c->coh_live_line) : NULL;
+    __atomic_fetch_add(spu_coh_live_slot(line), 1u, __ATOMIC_SEQ_CST);
+    c->coh_live_line = line;
+    c->coh_live_counted = 1;
+    return old;
+}
+
+/* PS3RECOMP_SPU_LIVE_HOLDERS_AB=<secs> (with =1): the counts run all the time, the skip in turns ("[live-holders] on|off"). =2: walks
+ * anyway and counts skips that would have missed a holder (must stay 0). */
+static int s_live_ab = -1, s_live_turn = 1; static unsigned long long s_live_next; unsigned long g_spu_coh_live_would, g_spu_coh_live_wrong;
+static __attribute__((noinline)) int spu_coh_live_turn(void)      /* lock-line lock held */
+{
+    extern unsigned long long ps3_qpc_us(void);
+    if (s_live_ab < 0) { const char* e = getenv("PS3RECOMP_SPU_LIVE_HOLDERS_AB"); s_live_ab = e && atoi(e) > 0 ? atoi(e) : 0; }
+    if (!s_live_ab) return 1;
+    static unsigned tick; if (tick++ & 63u) return s_live_turn;
+    const unsigned long long t = ps3_qpc_us();
+    if (!s_live_next) s_live_next = t;
+    if (t >= s_live_next) { s_live_next = t + (unsigned long long)s_live_ab * 1000000ull; s_live_turn = !s_live_turn; fprintf(stderr, "[live-holders] %s\n", s_live_turn ? "on" : "off"); }
+    return s_live_turn;
+}
 
 /* After the writer's fence: may this notify skip the holder walk? */
 static inline int spu_coh_live_idle(uint32_t line)
 {
     if (spu_coh_live_enabled() <= 0) return 0;
+    if (s_live_ab && !spu_coh_live_turn()) return 0;
     if (__atomic_load_n(spu_coh_live_slot(line), __ATOMIC_RELAXED) != 0) return 0;
+    if (s_coh_live_on == 2) {
+        g_spu_coh_live_would++;
+        for (unsigned i = 0; i < s_coh_n; i++) if (s_coh_ctxs[i] && __atomic_load_n(&s_coh_ctxs[i]->resv_valid, __ATOMIC_RELAXED) && (__atomic_load_n(&s_coh_ctxs[i]->resv_ea, __ATOMIC_RELAXED) & ~127u) == line
+            && __atomic_load_n(spu_coh_live_slot(line), __ATOMIC_SEQ_CST) == 0
+            && __atomic_load_n(&s_coh_ctxs[i]->resv_valid, __ATOMIC_ACQUIRE) && (__atomic_load_n(&s_coh_ctxs[i]->resv_ea, __ATOMIC_ACQUIRE) & ~127u) == line) g_spu_coh_live_wrong++;   /* and still held: not one that ended between the two reads */
+        if (!(g_spu_coh_live_would & 0x3FFFFu)) fprintf(stderr, "[live-holders] check: %lu walks could be skipped of %lu notices, WRONG %lu\n", g_spu_coh_live_would, g_spu_coh_notes, g_spu_coh_live_wrong);
+        return 0;
+    }
     __atomic_fetch_add(&g_spu_coh_live_skips, 1ul, __ATOMIC_RELAXED);
     return 1;
 }
@@ -474,8 +514,30 @@ static inline int spu_coh_holds(const spu_context* c, uint32_t line)
            (__atomic_load_n(&c->resv_ea, __ATOMIC_RELAXED) & ~127u) == line;
 }
 
+/* tests/test_spu_lr_sleep_race.c: widens the gap between the two steps that end a peer's reservation */
+#ifdef SPU_COH_RACE_TEST
+#define SPU_COH_RACE_WINDOW() do { static unsigned n_; if (!(n_++ & 63u)) for (int i_ = 0; i_ < SPU_COH_RACE_TEST; i_++) __builtin_ia32_pause(); } while (0)
+#else
+#define SPU_COH_RACE_WINDOW() ((void)0)
+#endif
+
+/* A write ends c's reservation: gone FIRST, then the event, never the other way round.
+ *
+ * GETLLAR and the event acknowledge no longer take the lock-line lock, so c runs on between the two steps. With the event first
+ * (until flight 219, 2026-12-23) c could read it, acknowledge it and reserve again; the late "gone" then wiped the NEW
+ * reservation with no event to show for it. A wait that looks again by itself never noticed; a wait that sleeps until the event
+ * (SPU_LR_BLOCK) slept for good and froze the game. This way round the worst case is a reservation ended with its event still to
+ * come, or an event for a reservation already renewed, which makes c read the line once more. The event's locked OR makes the
+ * store before it visible first. tests/test_spu_lr_sleep_race.c reproduces the hang with the old order. */
+static inline void spu_coh_end_reservation(spu_context* c)
+{
+    __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELAXED);
+    SPU_COH_RACE_WINDOW();
+    SPU_EVENT_SET(c, SPU_EVENT_LR);
+}
+
 void (*g_ps3_slotrec)(int kind, uint32_t ea, uint32_t oldw, uint32_t neww); uint32_t g_ps3_slotrec_lo, g_ps3_slotrec_span;
-void (*g_ps3_slot_send)(uint32_t port, uint32_t value, uint32_t queue, uint32_t resv_ea);
+void (*g_ps3_slot_send)(uint32_t port, uint32_t value, uint32_t queue, uint32_t resv_ea);   /* spu_coherency.h */
 int spu_coh_reserve_fast(spu_context* ctx, uint32_t ea)
 {
     if (!ctx || !__atomic_load_n(&ctx->coh_listed, __ATOMIC_RELAXED) ||
@@ -484,10 +546,11 @@ int spu_coh_reserve_fast(spu_context* ctx, uint32_t ea)
     /* Retire any older reservation before retargeting it. The fence is what
      * the argument above rests on, and what orders the live count (raised
      * here, before it) against the caller's copy of the line. */
-    spu_coh_live_begin(ctx, ea);
+    uint32_t* const old_count = spu_coh_live_move(ctx, ea);
     __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&ctx->resv_ea, ea, __ATOMIC_RELAXED);
     __atomic_store_n(&ctx->resv_valid, 1, __ATOMIC_RELAXED);
+    if (old_count) __atomic_fetch_sub(old_count, 1u, __ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     return 1;
 }
@@ -511,7 +574,7 @@ static void spu_coh_census(uint32_t line, void* caller)
     const unsigned long tid = 0;
 #endif
     const uintptr_t rva = (uintptr_t)caller - base;
-    while (__atomic_exchange_n(&lk, 1, __ATOMIC_ACQUIRE)) {}
+    while (__atomic_exchange_n(&lk, 1, __ATOMIC_ACQUIRE)) SPU_GIVE_CPU();   /* the holder prints */
     uint32_t h = ((line >> 7) ^ (uint32_t)rva * 40503u ^ (uint32_t)tid * 977u) * 2654435761u;
     for (int k = 0; k < 32; k++) {
         int i = (int)((h + k) & (N - 1));
@@ -543,6 +606,7 @@ void spu_coh_notify_write_except(uint32_t ea, const void* self)
     spu_coh_writer_fence();
     spu_coh_swatch_store(ea);   /* after the fence: the store is visible before the watch's epoch is read */
     spu_coh_wake_watches(line);
+    g_spu_coh_notes++;
     if (spu_coh_live_idle(line)) return;   /* no SPU can hold this line now */
     spu_coh_census(line, __builtin_return_address(0));
     for (unsigned i = 0; i < SPU_COH_PREFETCH; i++) spu_coh_prefetch_holder(i);
@@ -551,8 +615,7 @@ void spu_coh_notify_write_except(uint32_t ea, const void* self)
         spu_context* c = s_coh_ctxs[i];
         if (!c || (const void*)c == self) continue;
         if (spu_coh_holds(c, line)) {
-            SPU_EVENT_SET(c, SPU_EVENT_LR);
-            __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELAXED);
+            spu_coh_end_reservation(c);
             g_spu_lr_raise++;
             spu_ch_wake(c);
         }
@@ -566,6 +629,7 @@ void spu_coh_notify_write(uint32_t ea)
     spu_coh_writer_fence();
     spu_coh_swatch_store(ea);   /* after the fence: the store is visible before the watch's epoch is read */
     spu_coh_wake_watches(line);
+    g_spu_coh_notes++;
     if (spu_coh_live_idle(line)) return;   /* no SPU can hold this line now */
     spu_coh_census(line, __builtin_return_address(0));
     for (unsigned i = 0; i < SPU_COH_PREFETCH; i++) spu_coh_prefetch_holder(i);
@@ -574,8 +638,7 @@ void spu_coh_notify_write(uint32_t ea)
         spu_context* c = s_coh_ctxs[i];
         if (!c) continue;
         if (spu_coh_holds(c, line)) {
-            SPU_EVENT_SET(c, SPU_EVENT_LR);
-            __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELAXED);   /* reservation lost, PUTLLC must fail */
+            spu_coh_end_reservation(c);                      /* PUTLLC must fail */
             /* SPU_PUTLLC_WHY=1: name the agent that killed it. A PUTLLC that
              * always fails for "no reservation" is useless without knowing who
              * took it away -- a peer SPU, or the PPU committing to the line. */
@@ -747,6 +810,12 @@ static void sw_hook_note_host_write(const void* host, size_t len)
 
 int vm_swatch_active(void) { return g_vm_swatch_bits != NULL; }
 
+int vm_swatch_watched(uint32_t ea)
+{
+    const unsigned char* b = g_vm_swatch_bits; const uint32_t l = ea >> SPU_COH_LINE_SHIFT;
+    return b && (__atomic_load_n(&b[l >> 3], __ATOMIC_RELAXED) >> (l & 7) & 1);
+}
+
 int vm_swatch_enable(void)
 {
     static int s_state;                 /* 0 not tried, 1 on, -1 refused */
@@ -810,7 +879,7 @@ uint32_t vm_swatch_arm(uint32_t ea, uint32_t len)
     if (!g_spu_coh_bits) g_spu_coh_bits = s_coh_bitmap;
     const uint32_t e = __atomic_add_fetch(&s_sw_now, 1u, __ATOMIC_SEQ_CST);
     spu_lockline_unlock();
-    s_sw_arms++; s_sw_lines += fresh;
+    __atomic_fetch_add(&s_sw_arms, 1ull, __ATOMIC_RELAXED); __atomic_fetch_add(&s_sw_lines, (uint64_t)fresh, __ATOMIC_RELAXED);
     return e;
 }
 
@@ -894,6 +963,43 @@ void vm_swatch_stats(vm_swatch_stats_t* out)
 }
 #endif
 
+/* For the slot recorder: the SPURS tasks alive now (not the kernels). A task that holds a live reservation outside the recorded lines
+ * counts as waiting, any other as working; self is left out of both. Read unlocked: a moment's picture. */
+#if defined(_WIN32) && !defined(__MINGW32__)
+static __declspec(thread) const spu_context* t_slot_ctx;
+#else
+static __thread const spu_context* t_slot_ctx;
+#endif
+   /* the task this thread runs, set at its last look at a recorded line */
+void spu_coh_slot_ctx(const spu_context* c) { t_slot_ctx = c; }
+static uint32_t spu_be32(const spu_context* c, uint32_t a) { const uint8_t* q = c->ls + (a & SPU_LS_MASK & ~3u); return ((uint32_t)q[0] << 24) | ((uint32_t)q[1] << 16) | ((uint32_t)q[2] << 8) | q[3]; }
+/* the return address saved in the caller's frame of the routine that stands at the slot: who gives the block back */
+uint32_t spu_coh_slot_caller(void)
+{
+    const spu_context* c = t_slot_ctx; if (!c) return 0;
+    const uint32_t up = spu_be32(c, c->gpr[1]._u32[0]) & 0x3FFFFu;
+    return up ? spu_be32(c, up + 16) & 0x3FFFFu : 0;
+}
+int spu_coh_tasks(const spu_context* self, char* b, int cap, int* waiting)
+{
+    int work = 0, wait = 0, p = 0; const unsigned n = s_coh_n;
+    if (!self) self = t_slot_ctx;
+    for (unsigned i = 0; i < n && s_coh_ctxs; i++) {
+        const spu_context* c = s_coh_ctxs[i];
+        if (!c || c->image_id == 1342177281) continue;
+        const int v = __atomic_load_n(&c->resv_valid, __ATOMIC_RELAXED); const uint32_t ea = __atomic_load_n(&c->resv_ea, __ATOMIC_RELAXED);
+        const int w = v && ea - g_ps3_slotrec_lo >= g_ps3_slotrec_span;
+        if (c != self) { if (w) wait++; else work++; }
+        if (b && p < cap - 90) p += snprintf(b + p, (size_t)(cap - p), " [%s%d pc %05X line %08X %s]", c == self ? "ITSELF " : "", c->image_id, c->pc & 0x3FFFFu, ea, w ? "waits" : v ? "at a slot" : "works");
+        if (b && !w && p < cap - 160) {      /* its call chain in the local store: return addresses, innermost first */
+            uint32_t sp = c->gpr[1]._u32[0]; p += snprintf(b + p, (size_t)(cap - p), " <%05X", c->gpr[0]._u32[0] & 0x3FFFFu);
+            for (int k = 0; k < 10; k++) { const uint32_t up = spu_be32(c, sp) & 0x3FFFFu; if (up <= (sp & 0x3FFFFu) || !up) break; p += snprintf(b + p, (size_t)(cap - p), " %05X", spu_be32(c, up + 16) & 0x3FFFFu); sp = up; }
+            p += snprintf(b + p, (size_t)(cap - p), ">"); }
+    }
+    if (waiting) *waiting = wait;
+    return work;
+}
+
 /* Freeze report: every live SPU context that holds or has held a reservation
  * (every SPURS kernel, task and job worker that ever did an atomic), with where
  * it is (pc, status) and which line it watches. Read unlocked: a report taken
@@ -903,20 +1009,20 @@ void spu_ctx_census(void)
 {
     extern uint8_t* vm_base;
     const unsigned n = s_coh_n;
-    fprintf(stderr, "[spu-census] %u contexts\n", n);
+    ps3_rep("[spu-census] %u contexts\n", n);
     for (unsigned i = 0; i < n && s_coh_ctxs; i++) {
         const spu_context* c = s_coh_ctxs[i];
         if (!c) continue;
-        fprintf(stderr, "[spu-census]   ctx %p spu=%X img=%d pc=0x%05X status=%u resv[%d 0x%08X] ev stat=0x%X mask=0x%X wkl=%08X",
+        ps3_rep("[spu-census]   ctx %p spu=%X img=%d pc=0x%05X status=%u resv[%d 0x%08X] ev stat=0x%X mask=0x%X wkl=%08X",
                 (const void*)c, c->spu_id, c->image_id, c->pc & 0x3FFFFu, c->status,
                 c->resv_valid, c->resv_ea, c->event_status, c->event_mask,
                 ((uint32_t)c->ls[0x1DC] << 24) | ((uint32_t)c->ls[0x1DD] << 16) | ((uint32_t)c->ls[0x1DE] << 8) | c->ls[0x1DF]);
         if (c->resv_ea && vm_base) {
             const uint8_t* p = vm_base + c->resv_ea;
-            fprintf(stderr, " line:");
+            ps3_rep(" line:");
             for (int k = 0; k < 32; k += 4)
-                fprintf(stderr, " %02X%02X%02X%02X", p[k], p[k + 1], p[k + 2], p[k + 3]);
+                ps3_rep(" %02X%02X%02X%02X", p[k], p[k + 1], p[k + 2], p[k + 3]);
         }
-        fprintf(stderr, "\n");
+        ps3_rep("\n");
     }
 }

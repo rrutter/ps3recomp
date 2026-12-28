@@ -166,7 +166,23 @@ static void write_be64(uint32_t addr, uint64_t val)
  * (cellAudio.c, which sets the hook when its mix thread starts). */
 int (*g_usleep_audio_poll)(uint64_t usec);
 
+static int64_t usleep_body(ppu_context* ctx);
+/* How long the main thread (id 1) slept here, us, and how often: [0] all its sleeps, [1] those of 30 us. A title whose main waits for the
+ * RSX in a sleep loop shows that wait in none of the blocking counters (Heavenly Sword's fence, guest 0x00B3A2D0, sleeps 30 us a turn). */
+volatile unsigned long long g_main_usleep_us[2]; volatile unsigned g_main_usleep_n[2];
 int64_t sys_timer_usleep(ppu_context* ctx)
+{
+    if (ctx->thread_id != 1) return usleep_body(ctx);
+    extern unsigned long long ps3_qpc_us(void);
+    const int k = LV2_ARG_U64(ctx, 0) == 30;
+    const unsigned long long t0 = ps3_qpc_us();
+    const int64_t r = usleep_body(ctx);
+    const unsigned long long d = ps3_qpc_us() - t0;
+    g_main_usleep_us[0] += d; g_main_usleep_n[0]++;
+    if (k) { g_main_usleep_us[1] += d; g_main_usleep_n[1]++; }
+    return r;
+}
+static int64_t usleep_body(ppu_context* ctx)
 {
     uint64_t usec = LV2_ARG_U64(ctx, 0);
     ppu_thread_note_block(ctx->thread_id);   /* PS3_PRIO_START */
@@ -326,7 +342,7 @@ int64_t sys_timer_usleep(ppu_context* ctx)
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
-            static __declspec(thread) HANDLE t_timer;
+            static __thread HANDLE t_timer;   /* not __declspec(thread): MinGW ignores it, and the threads would share one */
             if (!t_timer)
                 t_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                                  TIMER_ALL_ACCESS);

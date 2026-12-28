@@ -3,6 +3,7 @@
  */
 
 #include "sys_event.h"
+#include "../platform/freeze_watch.h"   /* ps3_rep */
 #include "../spu/spu_coherency.h"      /* g_ps3_slotrec */
 #include "sys_ppu_thread.h"         /* ppu_thread_note_block */
 #include "../ps3_log.h"
@@ -1942,17 +1943,17 @@ void sys_event_queue_dump(void)
     for (int i = 0; i < SYS_EVENT_QUEUE_MAX; i++) {
         const sys_event_queue_info* q = &g_sys_event_queues[i];
         if (!q->active) continue;
-        fprintf(stderr, "[evq] queue %d '%.8s' type %d: pending %d, waiters %d, pushes %llu, cancelled %d; last src 0x%llX d 0x%llX 0x%llX 0x%llX\n",
+        ps3_rep("[evq] queue %d '%.8s' type %d: pending %d, waiters %d, pushes %llu, cancelled %d; last src 0x%llX d 0x%llX 0x%llX 0x%llX\n",
                 i + 1, q->name, (int)q->type, q->count, q->waiters, s_pushes[i], q->cancelled,
                 (unsigned long long)s_last_evt[i].source, (unsigned long long)s_last_evt[i].data1,
                 (unsigned long long)s_last_evt[i].data2, (unsigned long long)s_last_evt[i].data3);
         const unsigned n = s_ring_n[i], k0 = n > EVQ_RING ? n - EVQ_RING : 0;
         for (unsigned k = k0; k < n; k++) {
             const sys_event_t* e = &s_ring[i][k % EVQ_RING];
-            fprintf(stderr, "[evq]     push #%u: src 0x%llX d 0x%llX 0x%llX 0x%llX\n", k + 1,
+            ps3_rep("[evq]     push #%u: src 0x%llX d 0x%llX 0x%llX 0x%llX\n", k + 1,
                     (unsigned long long)e->source, (unsigned long long)e->data1,
                     (unsigned long long)e->data2, (unsigned long long)e->data3);
         }
     }
-    fflush(stderr);
+    ps3_rep_flush();
 }

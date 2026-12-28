@@ -73,8 +73,8 @@ int translate(const char* hlsl, int stage, std::vector<unsigned int>& spirv,
         return -1;
     }
 
-    const EShLanguage lang = (stage == RSX_SHADER_STAGE_VERTEX) ? EShLangVertex
-                                                                : EShLangFragment;
+    const EShLanguage lang = stage == RSX_SHADER_STAGE_VERTEX ? EShLangVertex
+                           : stage == RSX_SHADER_STAGE_COMPUTE ? EShLangCompute : EShLangFragment;
     const EShMessages msgs =
         (EShMessages)(EShMsgSpvRules | EShMsgVulkanRules | EShMsgReadHlsl);
 
@@ -167,10 +167,16 @@ static void point_coord_patch(std::vector<unsigned int>& w)
 
 const u32 kCacheFormat = 1;
 const u32 kCacheMagic = 0x56505352u;   /* "RSPV" */
-/* This file's compile time stands for translate()'s options and the binding
- * contract in rsx_shader_spirv.h: when either changes, this file is rebuilt,
- * and the files an older build wrote become misses. */
+/* The translator's identity stands for translate()'s options and the binding
+ * contract in rsx_shader_spirv.h. The build passes a hash of those two files
+ * (CMakeLists.txt): files an older translator wrote become misses, a plain
+ * rebuild keeps them, and the same source gives the same program. Without it,
+ * this file's compile time stands in. */
+#ifdef PS3RECOMP_SPIRV_TRANSLATOR_ID
+const char kTranslatorBuild[24] = PS3RECOMP_SPIRV_TRANSLATOR_ID;
+#else
 const char kTranslatorBuild[24] = __DATE__ " " __TIME__;
+#endif
 
 struct Cache {
     std::mutex lock;
@@ -283,7 +289,7 @@ extern "C" int rsx_hlsl_to_spirv(const char* hlsl, int stage,
         put_log(log, log_size, "bad arguments", nullptr);
         return -1;
     }
-    if (stage != RSX_SHADER_STAGE_VERTEX && stage != RSX_SHADER_STAGE_FRAGMENT) {
+    if (stage != RSX_SHADER_STAGE_VERTEX && stage != RSX_SHADER_STAGE_FRAGMENT && stage != RSX_SHADER_STAGE_COMPUTE) {
         put_log(log, log_size, "unknown shader stage", nullptr);
         return -1;
     }

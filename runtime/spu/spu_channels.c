@@ -12,6 +12,8 @@
  * embed one), in a small lazily-populated registry.
  */
 
+#include "spu_context.h"
+#include "spu_self.h"
 #include "spu_dma.h"
 #include "spu_coherency.h" /* lock-line lock + PPU-write coherence bitmap */
 #include "spu_coh_pages.h" /* the per-page store test: filled when a store diagnostic arms */
@@ -41,6 +43,10 @@ extern SPU_THREAD_LOCAL unsigned long long g_spu_cnt_llar, g_spu_cnt_llfail;   /
 #endif
 #ifndef _WIN32
 #include <sched.h>   /* sched_yield */
+#endif
+#ifdef __linux__
+#include <unistd.h>
+#include <sys/syscall.h>
 #endif
 #include <time.h>
 #include "../platform/win32_compat.h"
@@ -98,6 +104,8 @@ static uint64_t spu_host_ns(void)
 void (*g_spu_line_commit_hook)(uint32_t line) = 0;
 /* spu_workload.c: wakes tasks parked in WAIT_SIGNAL on that line's taskset. */
 void spu_taskset_line_committed(uint32_t line);
+extern volatile int g_spu_tp;                               /* SPU_TASK_PROBE (spu_tprobe.h, included further down) */
+static void spu_tp_prog(spu_context* ctx, int begin);
 /* SPU_LS_WATCH=0x1BE80[,0x927D80...]: watch up to 4 16-byte LS lines (reads
  * and writes) in every SPU image. See spu_ls_watch_hit2 for the fast path. */
 #define SPU_WATCH_MAX 4
@@ -212,6 +220,16 @@ __attribute__((naked, noinline, noreturn)) static void spu_lean_longjmp(void* bu
 }
 #endif
 static volatile int g_spu_jmp_lean = -1;        /* -1 not read yet */
+static void spu_self_turn(int on)               /* SPU_SELF_FS=1 takes turns with it (spu_self.h) */
+{
+#ifdef SPU_SELF_H
+#if PS3RECOMP_SPU_CTX_TRAMP && (defined(__x86_64__) || defined(_M_X64)) && !defined(_WIN32)
+    static int want = -1; if (want < 0) { const char* e = getenv("SPU_SELF_FS"); want = e && atoi(e) == 1; }
+    if (want) g_spu_self_fs = on;
+#endif
+#endif
+    (void)on;
+}
 static int s_spu_jmp_lean_ab;
 static atomic_int s_spu_jmp_lean_init;
 static int s_spu_jmp_lean_said[3];
@@ -225,9 +243,15 @@ static void* spu_jmp_lean_turns(void* arg)
 {
     (void)arg;
     for (unsigned sec = 0;; sec++) {
-        const int on = !((sec / (unsigned)s_spu_jmp_lean_ab) & 1u);
-        if (on != g_spu_jmp_lean) {
+#ifdef _WIN32
+        const unsigned now = sec;
+#else
+        struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); const unsigned now = (unsigned)ts.tv_sec;   /* the clock's own tens, as HS_MEMCMP_AB */
+#endif
+        const int on = !((now / (unsigned)s_spu_jmp_lean_ab) & 1u);
+        if (on != g_spu_jmp_lean || !sec) {
             g_spu_jmp_lean = on;
+            spu_self_turn(on);
             fprintf(stderr, "[jmp-lean] %s\n", on ? "on" : "off");
         }
 #ifdef _WIN32
@@ -620,6 +644,8 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
 {
     const uint64_t fpcr_outer = spu_float_mode_enter(ctx);   /* not modified after setjmp */
     int halted = 0;
+    const int tp_run = g_spu_tp > 0 && !s_spu_halt_armed;    /* SPU_TASK_PROBE: a task's program, not a run nested in one */
+    if (__builtin_expect(tp_run, 0)) spu_tp_prog(ctx, 1);
     /* Job-args probe: image-1 (the WWS job binary) entries arrive at the crt
      * with r3/r4 zeroed in SOME runs while the jm2 runner sets them -- count
      * and stamp every image-1 run here to find the argless caller. */
@@ -718,6 +744,7 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
         SPU_DRAIN(ctx);
     }
     yz_lockstep_unregister(ctx);   /* leave the ring; hand the token onward */
+    if (__builtin_expect(tp_run, 0)) spu_tp_prog(ctx, 0);
     s_spu_halt_armed = outer_armed;
     if (outer_armed) memcpy(s_spu_halt_env, outer_env, sizeof(jmp_buf));
     spu_float_mode_leave(fpcr_outer);
@@ -836,7 +863,7 @@ static void spu_llar_census_note(int img, uint32_t lr, uint32_t line, int fast, 
     static struct { int img; uint32_t lr, line; unsigned long long n, nfast, cyc; } tab[N];
     static volatile long lk;
     static unsigned long long win, tot_n, tot_cyc;
-    while (__atomic_exchange_n(&lk, 1, __ATOMIC_ACQUIRE)) {}
+    while (__atomic_exchange_n(&lk, 1, __ATOMIC_ACQUIRE)) SPU_GIVE_CPU();   /* the holder prints */
     uint32_t h = ((line >> 7) ^ (lr * 40503u) ^ ((uint32_t)img * 9973u)) * 2654435761u;
     for (int k = 0; k < 32; k++) {
         int i = (int)((h + k) & (N - 1));
@@ -1087,8 +1114,8 @@ static int spu_putllc_commit(uint8_t* mem, const uint8_t* snap, const uint8_t* l
     return 1;
 }
 
-#ifdef _WIN32
-/* SPU_LLYIELD=<n> (default 0 = off; Windows only): a SPURS task that has read the same lock line n times in a row and
+#if defined(_WIN32) || defined(__linux__)
+/* SPU_LLYIELD=<n> (default 0 = off; Windows and Linux): a SPURS task that has read the same lock line n times in a row and
  * found it unchanged is waiting for another thread (Havok's semaphores and line locks). With fewer CPUs than such
  * waiters, the thread they wait for gets its turn only when Windows ends theirs, and the game stands still. From the
  * n-th look on, each one gives the CPU away first. No event is waited for, so none can be lost, and the program sees
@@ -1099,8 +1126,15 @@ static int spu_llyield(void)
     if (__builtin_expect(v < 0, 0)) {
         const char* e = getenv("SPU_LLYIELD"); int n = e ? atoi(e) : 0;
         if (e && !strcmp(e, "auto")) {
-            DWORD_PTR pm = 0, sm = 0; int cpus = 0;
+            int cpus = 0;
+#ifdef _WIN32
+            DWORD_PTR pm = 0, sm = 0;
             if (GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm)) cpus = __builtin_popcountll((unsigned long long)pm);
+#else
+            unsigned long pm[16];                    /* the CPUs this program may use, 1,024 at most */
+            const long got = syscall(SYS_sched_getaffinity, 0, sizeof pm, pm);
+            for (long i = 0; i < got / (long)sizeof pm[0]; i++) cpus += __builtin_popcountl(pm[i]);
+#endif
             n = cpus > 0 && cpus <= 8 ? 2 : 0;
             fprintf(stderr, "[spu-llyield] auto: %d logical CPUs, %s\n", cpus, n ? "on" : "off");
         }
@@ -1301,7 +1335,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
          * the new value, finds no difference, and never raises the event. Nobody
          * wakes anybody. Snapshotting from `ls` makes a later store leave BOTH
          * stale, which is exactly what makes the lost-reservation event fire. */
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
         const int same = !ctx->spu_group_id && spu_llyield() && ctx->resv_ea == ea &&
                          !memcmp(ctx->resv_line, ls, MFC_ATOMIC_LINE);   /* unchanged since this program's last look */
 #endif
@@ -1313,6 +1347,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
         if (llar_fast && spu_llar_census_on())
             spu_llar_census_note(ctx->image_id, ctx->gpr[0]._u32[0] & SPU_LS_MASK, ea & ~127u, 1, 0);
         ctx->atomic_stat = 4;
+        if (__builtin_expect((uint32_t)ea - g_ps3_slotrec_lo < g_ps3_slotrec_span, 0)) { extern void spu_coh_slot_ctx(const spu_context*); spu_coh_slot_ctx(ctx); }
         PS3_SLOTREC(6, ea, 0, (((uint32_t)ls[0] << 24) | ((uint32_t)ls[1] << 16) | ((uint32_t)ls[2] << 8) | ls[3]));
         ctx->dbg_getllar++;
         (*SPU_TS(ctx, SPU_TS_LLAR, g_spu_cnt_llar))++;
@@ -1333,7 +1368,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
                       m[0],m[1],m[2],m[3], m[4],m[5],m[6],m[7], m[8],m[9],m[10],m[11], m[12],m[13],m[14],m[15]);
           } }
         if (!llar_fast) spu_lockline_unlock();
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
         if (spu_llyield()) {
             static SPU_THREAD_LOCAL int t_same;
             if (!same) t_same = 0;
@@ -1409,6 +1444,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
         if (llc_match) {
             extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
             spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLC");
+            { extern void (*ps3_mfc_put_hook)(const void*, int, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const void*); if (ps3_mfc_put_hook) ps3_mfc_put_hook(ctx, ctx->image_id, (uint32_t)ctx->pc & SPU_LS_MASK, cmd, 0, ea, MFC_ATOMIC_LINE, ls); }
         }
         if (spu_llar_census_on())
             spu_llar_census_note(ctx->image_id, (ctx->gpr[0]._u32[0] & SPU_LS_MASK) | 0x100000u, ea & ~127u, llc_match, 0);
@@ -1514,6 +1550,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
         spu_lockline_lock();
         { extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
           spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLUC"); }
+        { extern void (*ps3_mfc_put_hook)(const void*, int, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const void*); if (ps3_mfc_put_hook) ps3_mfc_put_hook(ctx, ctx->image_id, (uint32_t)ctx->pc & SPU_LS_MASK, cmd, 0, ea, MFC_ATOMIC_LINE, ls); }
         memcpy(mem, ls, MFC_ATOMIC_LINE);              /* unconditional store */
         /* Unconditional, so it invalidates EVERY reservation on the line --
          * this SPU's included, which is why the notify runs before the
@@ -1556,8 +1593,8 @@ static int s_wrch_dmalog = -1;
 static int s_wrch_fast = -1;   /* SPU_WRCH_FAST=0: every write through spu_wrch_full (A/B) */
 static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd);
 
-/* WWSJOB_PUT_CENSUS (diagnostic, read only; 5-1 fresh-eyes review 12-15, Russ's "check things that
- * don't matter less often"): for a job the census was asked to watch (spu_put_census_begin, called by
+/* WWSJOB_PUT_CENSUS (diagnostic, read only; 5-1 fresh-eyes review 12-15, the idea of checking
+ * less often what does not matter): for a job the census was asked to watch (spu_put_census_begin, called by
  * the job runner in wwsjob_native.c), every plain PUT is compared, just before it is done, with the
  * bytes already at its destination, and its payload is hashed. A job whose every PUT wrote what was
  * already there changed nothing; a job whose payload hash equals its last run at the same descriptor
@@ -1732,6 +1769,7 @@ static void spu_put_census_cmd(spu_context* ctx, uint32_t v)
 
 /* An MFC channel write with no DMA diagnostic on: what spu_wrch_full does for
  * it, in a frame of its own size. */
+#include "spu_tprobe.h"
 #if defined(_MSC_VER) && !defined(__clang__)
 __declspec(noinline)
 #else
@@ -1740,6 +1778,16 @@ __attribute__((noinline))
 static void spu_wrch_mfc(spu_context* ctx, uint32_t channel, uint32_t v)
 {
     if (channel == MFC_Cmd) {
+        spu_tprobe* const tp = spu_tp_of(ctx);
+        if (__builtin_expect(tp != 0, 0)) {             /* SPU_TASK_PROBE: the same steps, timed */
+            const uint64_t f0 = PS3_FT_ON() ? ps3_ft_now() : 0, t0 = TP_NOW();
+            (*SPU_TS(ctx, SPU_TS_DMA, g_spu_cnt_dma))++;
+            if (g_spu_put_census) spu_put_census_cmd(ctx, v);
+            if (g_spu_jtrace_on) spu_jtrace_cmd(ctx, v);
+            if (!spu_mfc_atomic(ctx, v)) mfc_channel_write(mfc_for(ctx), ctx, channel, v);
+            spu_tp_cmd(tp, ctx, v, t0, f0);
+            return;
+        }
         (*SPU_TS(ctx, SPU_TS_DMA, g_spu_cnt_dma))++;
         if (__builtin_expect(g_spu_put_census | g_spu_jtrace_on, 0)) {
             if (g_spu_put_census) spu_put_census_cmd(ctx, v);
@@ -1868,7 +1916,7 @@ static void spu_wrch_full(spu_context* ctx, uint32_t channel, u128 value)
          * polling the MMIO window, whereas SPURS-thread mailboxes are drained
          * by paths that do not wake a stalled writer. A raw SPU's local store
          * is the guest window, not its own buffer. */
-        if (ctx->ls != ctx->ls_store)
+        if (ctx->ls != ctx->ls_store && vm_base && (uint64_t)(ctx->ls - vm_base) < 0x100000000ull)   /* a raw SPU's: guest memory, not a task's own (SPU_TASK_LS_DIRECT) */
             while (ctx->ch_out_mbox.count >= SPU_MBOX_DEPTH && ctx->status != SPU_STATUS_STOPPED) {
                 spu_honour_stop_request(ctx);
                 Sleep(0);
@@ -2015,9 +2063,11 @@ static int spu_ch_ready(spu_context* ctx, uint32_t channel)
 
 /* Signal the per-SPU wait CV so a blocked spu_rdch re-checks its predicate.
  * MUST be called by every producer AFTER it makes a read predicate true. */
+static void spu_lr_note_wake(void* ctx);
 void spu_ch_wake(spu_context* ctx)
 {
     if (!ctx) return;
+    spu_lr_note_wake(ctx);
     /* Pass through the waiter's lock first. spu_ch_wait tests its predicate and
      * goes to sleep under ch_wait_lock, but a producer makes the predicate true
      * outside it. A wake issued between the waiter's test and its sleep found
@@ -2054,41 +2104,28 @@ static void spu_ft_wait_span(spu_context* ctx, uint32_t channel, uint64_t t0)
 
 /* PS3_FTRACE, SPURS tasks on host threads (spu_workload.c): kind 22 = one task,
  * who = the host thread's task slot (1, 2, ... in order of first use), a = image;
- * kind 23 = a run of non-blocking `rdch RdEventStat` reads that found nothing
- * (a reservation spin: Havok's semaphore wait), who = same slot, a = reserved
- * line, b = LS pc where the spin ended. A task's busy time = 22 minus its 23s. */
+ * kind 23 = one wait for a semaphore (reservation spin), who = same slot, a = the
+ * line, b = the LS pc of the event read. A task's busy time = 22 minus its 23s.
+ * The waits come from the task probe (spu_tprobe.h, SPU_TASK_PROBE=1). Until
+ * flight 215 a mark of its own started at an event read that found nothing and
+ * ended at one that found the event: a thread whose next GETLLAR already saw
+ * the count never made that second read and was shown waiting while it worked. */
 static SPU_TLS uint32_t t_ft_task_who;
-static SPU_TLS uint64_t t_ft_spin0;
 static uint32_t s_ft_task_slots;
-/* Nonzero once any thread has taken a task slot. A thread's t_ft_task_who is
- * set only after this, by that same thread, so while this reads 0 the
- * thread's own slot is 0 too: the hot read in the event-status path asks this
- * plain global first and touches the thread-local (an emulated-TLS call on
- * the PS5, 0.35 M a second in flight 203) only when the trace ever ran. */
-static volatile int s_ft_task_any;
+uint32_t spu_ft_task_slot(void)
+{
+    if (!t_ft_task_who) t_ft_task_who = __atomic_add_fetch(&s_ft_task_slots, 1, __ATOMIC_RELAXED);
+    return t_ft_task_who;
+}
 uint32_t spu_ft_task_begin(void)
 {
     if (!PS3_FT_ON()) return 0;
-    if (!s_ft_task_any) s_ft_task_any = 1;
-    if (!t_ft_task_who) t_ft_task_who = __atomic_add_fetch(&s_ft_task_slots, 1, __ATOMIC_RELAXED);
-    t_ft_spin0 = 0;
-    return t_ft_task_who;
+    return spu_ft_task_slot();
 }
 void spu_ft_task_end(uint32_t image_id, uint64_t t0)
 {
     if (!t0 || !t_ft_task_who) return;
     ps3_ft_span(22, t_ft_task_who, image_id, 0, t0, ps3_ft_now());
-}
-static void spu_ft_spin_note(spu_context* ctx, int pending)
-{
-    if (!t_ft_task_who) return;
-    if (!pending) { if (!t_ft_spin0) t_ft_spin0 = ps3_ft_now(); return; }
-    if (t_ft_spin0) {
-        const uint64_t t1 = ps3_ft_now();
-        if (t1 - t_ft_spin0 >= ps3_ft_min_ns())
-            ps3_ft_span(23, t_ft_task_who, ctx->resv_ea, ctx->pc & SPU_LS_MASK, t_ft_spin0, t1);
-        t_ft_spin0 = 0;
-    }
 }
 
 /* Block the calling SPU host thread until `channel` is readable. */
@@ -2140,44 +2177,104 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
  * idiom became a busy spin: Havok's tasks re-ran GETLLAR on their semaphore
  * line ~1M times a second (2-2 jar fight), and every turn also acknowledged
  * the event under the global lock-line lock.
- * The wait spins SPU_LR_BLOCK_SPIN_US (default 20) re-checking the line, then
+ * The wait looks at the line SPU_LR_BLOCK_READS times (default 40, 8 PAUSEs apart), then
  * sleeps on the context's condition variable, which every LR producer signals
  * (spu_coh_notify_write: PPU coherent stores, peer PUTLLC/PUTLLUC/PUT); a 1 ms
  * re-poll (memcmp of the line, spu_resv_lost_poll) covers a writer that does
  * not notify. A stop request ends the wait like spu_ch_wait's. */
-static int spu_lr_block_on(void)
+static volatile int s_lr_block = -1;                      /* what the waits ask; in turns it moves at a task's start */
+static struct { uint64_t n, spun, slept, wakes, timeouts, orphans, cyc, cyc_max, lat, lat_n, lat_max; } s_lrw;
+static struct { void* volatile ctx; volatile uint64_t t; } s_lrs[16];        /* who sleeps, and when the wake was sent */
+static volatile int s_lr_sleepers;
+/* SPU_LR_BLOCK_AB=<s>: on in every other stretch of <s> seconds. Asked once a task (spu_workload.c): the clock is a system call on the PS5. */
+int spu_lr_block_turn(void)
 {
-    static int v = -1;
-    if (v < 0) { const char* e = getenv("SPU_LR_BLOCK"); v = e && e[0] == '1'; }
-    return v;
+    static int v = -1, ab;
+    if (__builtin_expect(v < 0, 0)) {
+        const char* a = getenv("SPU_LR_BLOCK_AB"); ab = a ? atoi(a) : 0;
+        const char* e = getenv("SPU_LR_BLOCK"); v = (e && e[0] == '1') || ab > 0;
+    }
+    int on = v;
+    if (v && ab > 0) on = (int)((ps3_qpc_us() / 1000000ull / (unsigned)ab) & 1ull);
+    if (__atomic_exchange_n(&s_lr_block, on, __ATOMIC_RELAXED) != on && ab > 0) fprintf(stderr, "[lr-block] %s\n", on ? "on" : "off");
+    return on;
 }
+int spu_lr_block_state(void) { return s_lr_block > 0; }      /* for reports */
+static int spu_lr_block_on(void) { const int v = s_lr_block; return __builtin_expect(v < 0, 0) ? spu_lr_block_turn() : v; }
+/* a producer is about to wake ctx: the time, for the wake's cost */
+static void spu_lr_note_wake(void* ctx)
+{
+    if (!s_lr_sleepers) return;
+    for (int i = 0; i < 16; i++) if (s_lrs[i].ctx == ctx) { if (!s_lrs[i].t) s_lrs[i].t = __builtin_ia32_rdtsc(); return; }
+}
+/* every 10 s, no lock held */
+static void spu_lr_report(void)
+{
+    static volatile unsigned long long s_last; static uint64_t s_c0;
+    const unsigned long long us = ps3_qpc_us(); unsigned long long l = s_last;
+    if (us - l < 10000000ull || !__atomic_compare_exchange_n(&s_last, &l, us, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+    const uint64_t c = __builtin_ia32_rdtsc(); const double k = l && c > s_c0 ? (double)(us - l) / (double)(c - s_c0) : 0; s_c0 = c;
+#define LRG(f) (double)__atomic_exchange_n(&s_lrw.f, 0, __ATOMIC_RELAXED)
+    const double n = LRG(n), sp = LRG(spun), sl = LRG(slept), w = LRG(wakes), to = LRG(timeouts), orp = LRG(orphans), cy = LRG(cyc), mx = LRG(cyc_max), la = LRG(lat), ln = LRG(lat_n), lm = LRG(lat_max);
+#undef LRG
+    if (l && n > 0) fprintf(stderr, "[lr-block] %.0f waits in 10 s: %.0f ended in the spin, %.0f slept, %.1f us each (max %.0f); %.0f woken, %.0f ran into the 1 ms; from the wake to running %.1f us (max %.0f, %.0f timed); lost without an event %.0f\n",
+        n, sp, sl, sl > 0 ? cy * k / sl : 0.0, mx * k, w, to, ln > 0 ? la * k / ln : 0.0, lm * k, ln, orp);
+}
+static void spu_lr_max(uint64_t* m, uint64_t v) { uint64_t o = *m; while (v > o && !__atomic_compare_exchange_n(m, &o, v, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) { } }
+#define LRA(f, v) __atomic_add_fetch(&s_lrw.f, (uint64_t)(v), __ATOMIC_RELAXED)
 static void spu_lr_wait(spu_context* ctx)
 {
-    static long long s_spin_us = -1;
-    if (s_spin_us < 0) { const char* e = getenv("SPU_LR_BLOCK_SPIN_US"); s_spin_us = e ? atoll(e) : 20; }
+    static int s_reads = -1;                              /* looks at the line before sleeping, 8 PAUSEs apart */
+    if (s_reads < 0) { const char* e = getenv("SPU_LR_BLOCK_READS"); s_reads = e ? atoi(e) : 40; }
     if (spu_ch_ready(ctx, SPU_RdEventStat)) return;
-    const unsigned long long t0 = ps3_qpc_us();
-    while (ps3_qpc_us() - t0 < (unsigned long long)s_spin_us) {
-        for (int i = 0; i < 32; i++) __builtin_ia32_pause();
-        if (spu_ch_ready(ctx, SPU_RdEventStat)) return;
+    LRA(n, 1);
+    for (int k = 0; k < s_reads; k++) {
+        for (int i = 0; i < 8; i++) __builtin_ia32_pause();
+        if (spu_ch_ready(ctx, SPU_RdEventStat)) { LRA(spun, 1); return; }
         if (ctx->stop_request) spu_honour_stop_request(ctx);
     }
+    const uint64_t c0 = __builtin_ia32_rdtsc(); int slot = -1;
+    for (int i = 0; i < 16 && slot < 0; i++) { void* none = NULL; if (!s_lrs[i].ctx && __atomic_compare_exchange_n(&s_lrs[i].ctx, &none, (void*)ctx, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) slot = i; }
+    __atomic_add_fetch(&s_lr_sleepers, 1, __ATOMIC_SEQ_CST);
     ctx->status = SPU_STATUS_WAITING_CHANNEL;
     yz_lockstep_block_begin(ctx);
+    int timed = 0;
     while (!spu_ch_ready(ctx, SPU_RdEventStat)) {
         if (ctx->stop_request) {
             yz_lockstep_block_end(ctx);
+            if (slot >= 0) { s_lrs[slot].t = 0; __atomic_store_n(&s_lrs[slot].ctx, NULL, __ATOMIC_RELEASE); slot = -1; }
+            __atomic_sub_fetch(&s_lr_sleepers, 1, __ATOMIC_SEQ_CST);      /* the stop may not come back here */
             spu_honour_stop_request(ctx);
+            __atomic_add_fetch(&s_lr_sleepers, 1, __ATOMIC_SEQ_CST);
         }
         AcquireSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
         if (!spu_ch_ready(ctx, SPU_RdEventStat))
-            SleepConditionVariableSRW((CONDITION_VARIABLE*)&ctx->ch_wait_cv,
-                                      (SRWLOCK*)&ctx->ch_wait_lock, 1, 0);
+            timed = !SleepConditionVariableSRW((CONDITION_VARIABLE*)&ctx->ch_wait_cv,
+                                               (SRWLOCK*)&ctx->ch_wait_lock, 1, 0);
         ReleaseSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
+        if (timed) {
+            LRA(timeouts, 1);
+            /* No reservation, no event: nothing is left that could wake this wait (flight 219 froze here; the cause is fixed in
+             * spu_coh_end_reservation). Read as without the switch: nothing pending, the program looks at its line again. */
+            if (!__atomic_load_n(&ctx->resv_valid, __ATOMIC_ACQUIRE) && !spu_ch_ready(ctx, SPU_RdEventStat)) {
+                static volatile int s_said; LRA(orphans, 1);
+                if (!__atomic_exchange_n(&s_said, 1, __ATOMIC_RELAXED)) fprintf(stderr, "[lr-block] a sleeper had lost its line without an event: let go\n");
+                break;
+            }
+        }
     }
     yz_lockstep_block_end(ctx);
     ctx->status = SPU_STATUS_RUNNING;
+    const uint64_t c1 = __builtin_ia32_rdtsc();
+    __atomic_sub_fetch(&s_lr_sleepers, 1, __ATOMIC_SEQ_CST);
+    if (slot >= 0) {
+        const uint64_t t = s_lrs[slot].t; s_lrs[slot].t = 0; __atomic_store_n(&s_lrs[slot].ctx, NULL, __ATOMIC_RELEASE);
+        if (t && c1 > t) { LRA(lat, c1 - t); LRA(lat_n, 1); spu_lr_max(&s_lrw.lat_max, c1 - t); }
+    }
+    LRA(slept, 1); LRA(cyc, c1 - c0); spu_lr_max(&s_lrw.cyc_max, c1 - c0); if (!timed) LRA(wakes, 1);
+    spu_lr_report();
 }
+#undef LRA
 /* SPU_EVSPIN_PAUSE=<n> (default 0 = off): a non-blocking `rdch RdEventStat`
  * waiting only for a lost reservation (Havok's semaphore spin: GETLLAR ->
  * count 0 -> rdch -> ack -> again) first spins up to n PAUSEs, re-checking
@@ -2214,7 +2311,7 @@ static void spu_evwait_note(uint32_t line, unsigned long long us)
     static struct { uint32_t line; unsigned long long n, us, max; } tab[N];
     static volatile long lk;
     static unsigned long long win;
-    while (__atomic_exchange_n(&lk, 1, __ATOMIC_ACQUIRE)) {}
+    while (__atomic_exchange_n(&lk, 1, __ATOMIC_ACQUIRE)) SPU_GIVE_CPU();   /* the holder prints */
     uint32_t h = (line >> 7) * 2654435761u;
     for (int k = 0; k < 16; k++) {
         int i = (int)((h + k) & (N - 1));
@@ -2245,6 +2342,7 @@ static void spu_evwait_note(uint32_t line, unsigned long long us)
  * ===========================================================================*/
 u128 spu_rdch(spu_context* ctx, uint32_t channel)
 {
+    { spu_tprobe* const tp = spu_tp_of(ctx); if (__builtin_expect(tp != 0, 0)) tp->s.rdch++; }
     spu_honour_stop_request(ctx);
     { static int s_c = -1; if (s_c < 0) { const char* e = getenv("SPU_CHHIST"); s_c = e ? (atoi(e) > 0 ? atoi(e) : 2000) : 0; }
       if (s_c) { static unsigned long long r[128]; static unsigned long long n;
@@ -2287,7 +2385,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
             spu_evstat_wait(ctx);
             spu_evwait_note(ctx->resv_ea, ps3_qpc_us() - t0);
         }
-        if (s_ft_task_any && PS3_FT_ON() && t_ft_task_who) spu_ft_spin_note(ctx, (ctx->event_status & ctx->event_mask) != 0);
+        { spu_tprobe* const tp = spu_tp_of(ctx); if (__builtin_expect(tp != 0, 0)) spu_tp_lap(tp, ctx, (ctx->event_status & ctx->event_mask) != 0); }
     }
 
     uint32_t v = 0;
@@ -2371,6 +2469,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
  * ===========================================================================*/
 uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
 {
+    { spu_tprobe* const tp = spu_tp_of(ctx); if (__builtin_expect(tp != 0, 0)) tp->s.rchcnt++; }
     spu_honour_stop_request(ctx);
     /* SPU_WHOPOLLS=<n>: rchcnt/park accounting PER SPU, printed every n calls
      * with the pc each SPU is sitting at.
@@ -3723,6 +3822,24 @@ void spu_set_ls_overrides(const spu_ls_override* table, int n)
  * first. SPU_TS=0 never binds (every access resolves the thread-local). */
 #include <pthread.h>
 __attribute__((noinline)) void* spu_thread_ptr(void) { return (void*)pthread_self(); }
+static __attribute__((noinline)) void* spu_self_call(void) { return (void*)pthread_self(); }   /* spu_thread_ptr is declared const: here every ask counts */
+volatile int g_spu_self_fs = -1;            /* spu_self.h */
+static unsigned long long s_self_n, s_self_bad;
+void* spu_self_slow(void)
+{
+    int m = g_spu_self_fs;
+    if (__builtin_expect(m < 0, 0)) {
+        const char* e = getenv("SPU_SELF_FS"); const int v = e ? atoi(e) : 0; int was = -1; m = v == 1 || v == 2 ? v : 0;
+        if (__atomic_compare_exchange_n(&g_spu_self_fs, &was, m, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && m) fprintf(stderr, "[self] SPU_SELF_FS=%d: %s\n", m, m == 2 ? "both ways asked and compared" : "a thread knows itself from %fs:16");
+    }
+    void* const p = spu_self_call();
+    if (m == 2) {
+        void* v; __asm__("movq %%fs:16, %0" : "=r"(v)); const unsigned long long n = __atomic_add_fetch(&s_self_n, 1, __ATOMIC_RELAXED);
+        if (v != p) __atomic_add_fetch(&s_self_bad, 1, __ATOMIC_RELAXED);
+        if (n == 1000 || n % 50000000u == 0 || (v != p && s_self_bad == 1)) fprintf(stderr, "[self] %llu asked, DIFFERENT %llu\n", n, s_self_bad);
+    }
+    return p;
+}
 void* spu_ts_bind(const spu_context* c, int slot, void* tls)
 {
     static int s_on = -1;
@@ -3751,7 +3868,85 @@ void* spu_ts_bind(const spu_context* c, int slot, void* tls)
 }
 #endif
 
+/* ---- SPU_IB_LEAN=1 (2026-12-25, default off): a short way through spu_indirect_branch ----
+ * The dispatch cache answers nearly every lookup, but each branch still walks past every special case around it. Here one test says
+ * that none of them applies (no overridden address, no interrupt return pending, no address below the task region, no taskset task
+ * registered, not the job's return address, no stack-reset entry, no diagnostic asked for, no job entry to time), and a cache entry
+ * keyed as in spu_lifted_lookup gives the target. Anything else goes the full way, which is unchanged; so does a miss, which fills
+ * the entry. SPU_IB_LEAN=2 (the proof): the short way only says where it would go, the full way runs, and at its call the two targets
+ * and the state the short way would have left are compared ("[spu-ib] N short answers, M DIFFERENT"; a full way that never reached
+ * its call counts as different too). SPU_IB_LEAN_SELFTEST=1 spoils one answer in 1,000,000, which the proof must report.
+ * g_spu_ib_lean may be switched while the game runs (0 or 1): both ways leave the same state. */
+int g_spu_ib_lean = -1;
+static int s_ib_self;
+static SPU_THREAD_LOCAL struct { spu_fn fn; uint32_t pc; int32_t delta; int task; unsigned long long n; } t_ib_chk;
+static unsigned long long s_ib_n, s_ib_bad;
+static void spu_indirect_branch_full(spu_context* ctx);
+static __attribute__((noinline, cold)) void spu_ib_lean_init(void)
+{
+    const char* e = getenv("SPU_IB_LEAN"); int v = e ? atoi(e) : 0;
+    static const char* const diag[] = { "WWSJOB_SHADOW", "YDKJ_CRI_CHAIN", "SPU_IBCOV", "SPU_POLLTRACE", "SPU_JOBTRACE", "LBP_HLE_JOBDONE", "SPU_JOBEXEC", "SPU_FT_JOB_LR" };
+    for (unsigned i = 0; v && i < sizeof diag / sizeof *diag; i++)
+        if (getenv(diag[i])) { fprintf(stderr, "[spu-ib] %s is set: the short way stays off\n", diag[i]); v = 0; }
+    if (v && spu_dcache_mode() != 1) { fprintf(stderr, "[spu-ib] SPU_DISPATCH_CACHE is not 1: the short way stays off\n"); v = 0; }
+    if (v < 0 || v > 2) v = 0;
+    e = getenv("SPU_IB_LEAN_SELFTEST"); s_ib_self = v == 2 && e && *e == '1';
+    if (v) fprintf(stderr, "[spu-ib] SPU_IB_LEAN=%d: %s\n", v, v == 2 ? "every short answer checked against the full way" : "on");
+    int was = -1; __atomic_compare_exchange_n(&g_spu_ib_lean, &was, v, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+}
+static inline __attribute__((always_inline)) spu_dcache_ent* spu_ib_short(spu_context* ctx, uint32_t pc)
+{
+    /* 0x3000 is SPU_TASKSET_TASK_LO: below it live the SPURS kernel's service addresses and the taskset policy */
+    if (pc < 0x3000u || pc == SPU_JOB_RETURN_LS || ctx->irq_saved || ctx->image_id == SPU_RESOLVER_ONLY_IMAGE_ID) return NULL;
+    if (s_task_elf_count | s_task_entry_count) return NULL;
+    if (spu_stack_reset_needed(ctx) || *SPU_TS(ctx, SPU_TS_OVR_N, t_ls_ovr_n)) return NULL;
+    if (PS3_FT_ON() && (ctx->gpr[0]._u32[0] & SPU_LS_MASK) == 0x30C0u) return NULL;
+    const uint32_t id = ctx->dcache_id;
+    spu_dcache_ent* const e = &(*SPU_TS(ctx, SPU_TS_DCACHE, t_dcache))[((pc >> 2) ^ (id * 0x9E3779B1u)) & (SPU_DCACHE_ENTRIES - 1)];
+    if (!e->fn || !id || e->id != id || e->lsa != pc || e->rgen != __atomic_load_n(&s_registry_count, __ATOMIC_ACQUIRE) ||
+        e->residency != ctx->dcache_residency || e->image != ctx->image_id || e->ovl != ctx->resident_ovl || e->task != ctx->resident_task) return NULL;
+    return e;
+}
+static __attribute__((noinline)) void spu_ib_check_begin(spu_context* ctx)
+{
+    if (t_ib_chk.fn) { t_ib_chk.fn = NULL; if (__atomic_fetch_add(&s_ib_bad, 1, __ATOMIC_RELAXED) < 16) fprintf(stderr, "[spu-ib] DIFFERENT: the full way never called pc=0x%05X\n", t_ib_chk.pc); }
+    const uint32_t pc = ctx->pc & SPU_LS_MASK;
+    spu_dcache_ent* const e = spu_ib_short(ctx, pc);
+    if (!e) return;
+    t_ib_chk.fn = e->fn; t_ib_chk.pc = pc; t_ib_chk.delta = e->reloc ? e->reloc_delta : ctx->reloc_delta; t_ib_chk.task = ctx->resident_task;
+    const unsigned long long n = ++t_ib_chk.n;
+    if (s_ib_self && n % 1000000 == 0) t_ib_chk.fn = (spu_fn)((char*)t_ib_chk.fn + 1);
+    if ((n & 0xFFFF) == 0) {
+        const unsigned long long a = __atomic_add_fetch(&s_ib_n, 0x10000, __ATOMIC_RELAXED);
+        if ((a & 0xFFFFFF) == 0) fprintf(stderr, "[spu-ib] %llu short answers, %llu DIFFERENT\n", a, __atomic_load_n(&s_ib_bad, __ATOMIC_RELAXED));
+    }
+}
+static __attribute__((noinline)) void spu_ib_check_end(spu_context* ctx, spu_fn fn)
+{
+    if (fn != t_ib_chk.fn || ctx->pc != t_ib_chk.pc || ctx->reloc_delta != t_ib_chk.delta || ctx->resident_task != t_ib_chk.task)
+        if (__atomic_fetch_add(&s_ib_bad, 1, __ATOMIC_RELAXED) < 16)
+            fprintf(stderr, "[spu-ib] DIFFERENT img=%d ovl=%d pc=0x%05X short=%p full=%p\n", ctx->image_id, ctx->resident_ovl, ctx->pc, (void*)t_ib_chk.fn, (void*)fn);
+    t_ib_chk.fn = NULL;
+}
 void spu_indirect_branch(spu_context* ctx)
+{
+    const int lean = __atomic_load_n(&g_spu_ib_lean, __ATOMIC_RELAXED);
+    if (__builtin_expect(lean == 1, 1)) {
+        const uint32_t pc = ctx->pc & SPU_LS_MASK;
+        const spu_dcache_ent* const e = spu_ib_short(ctx, pc);
+        if (__builtin_expect(e != NULL, 1)) {
+            (*SPU_TS(ctx, SPU_TS_IB, g_spu_cnt_ib))++;
+            (*SPU_TS(ctx, SPU_TS_LK, g_spu_cnt_lk))++;
+            ctx->pc = pc;
+            if (e->reloc) ctx->reloc_delta = e->reloc_delta;
+            __attribute__((musttail)) return e->fn(ctx);
+        }
+    } else if (lean < 0) spu_ib_lean_init();
+    else if (lean == 2) spu_ib_check_begin(ctx);
+    __attribute__((musttail)) return spu_indirect_branch_full(ctx);
+}
+
+static void spu_indirect_branch_full(spu_context* ctx)
 {
     (*SPU_TS(ctx, SPU_TS_IB, g_spu_cnt_ib))++;
     /* Real SPU bi/bisl mask the target to the 256 KB local store; the high bits
@@ -4217,6 +4412,7 @@ void spu_indirect_branch(spu_context* ctx)
                   s_dumped = 1; } } }
     }
     if (fn) {
+        if (__builtin_expect(__atomic_load_n(&g_spu_ib_lean, __ATOMIC_RELAXED) == 2, 0) && t_ib_chk.fn) spu_ib_check_end(ctx, fn);
         spu_check_stack_reset(ctx, fn);
         /* PS3_FTRACE: a job manager entering a streamed job is timed as one
          * kind-21 span (who = SPU, a = image, b = entry pc), so a timeline

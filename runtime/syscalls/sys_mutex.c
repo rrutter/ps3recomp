@@ -2,6 +2,7 @@
  * ps3recomp - Kernel mutex syscalls (implementation)
  */
 
+#include "../spu/spu_coherency.h"   /* SPU_GIVE_CPU */
 #include "sys_mutex.h"
 #include "../platform/darwin_compat.h"
 #include "sys_timer.h"   /* lv2_usec_deadline: sub-ms timed waits */
@@ -266,7 +267,7 @@ static void mutex_slow_note(uint32_t id, const char* name, uint64_t tid, uint32_
     static struct { uint32_t id, lr, own_lr; uint64_t tid, own; unsigned long long n, us, max; char name[9]; } tab[N];
     static volatile long lk; static unsigned long long win;
     extern unsigned long long ps3_qpc_us(void);
-    while (__atomic_exchange_n(&lk, 1, __ATOMIC_ACQUIRE)) {}
+    while (__atomic_exchange_n(&lk, 1, __ATOMIC_ACQUIRE)) SPU_GIVE_CPU();   /* the holder prints */
     uint32_t h = (id * 2654435761u) ^ (uint32_t)own * 40503u ^ own_lr ^ (uint32_t)tid * 977u;
     for (int k = 0; k < 16; k++) {
         int i = (int)((h + k) & (N - 1));
@@ -394,15 +395,17 @@ static void pol_cpu_relax(void)
 #endif
 }
 
+/* Held for a few memory writes only: nothing prints under it (pol_report hands its line back). */
 static void pol_stats_lock(void)   { while (__atomic_exchange_n(&s_pol_slk, 1, __ATOMIC_ACQUIRE)) pol_cpu_relax(); }
 static void pol_stats_unlock(void) { __atomic_store_n(&s_pol_slk, 0, __ATOMIC_RELEASE); }
 
-static void pol_report(unsigned long long now)
+/* called with the statistics lock held; fills `line` (written by the caller after the lock is given back) */
+static int pol_report(unsigned long long now, char* line, size_t cap)
 {
     if (!s_ps.win) s_ps.win = now;
-    if (now - s_ps.win < 2000000) return;
+    if (now - s_ps.win < 2000000) return 0;
     s_ps.win = now;
-    fprintf(stderr, "[mutex-polite] others: %llu locks, %llu waited %.1f ms (max %.2f); "
+    snprintf(line, cap, "[mutex-polite] others: %llu locks, %llu waited %.1f ms (max %.2f); "
             "re-lock gaps us <5:%llu <10:%llu <20:%llu <50:%llu <100:%llu <200:%llu <500:%llu <1000:%llu <5000:%llu more:%llu | "
             "polite: %llu locks, held %.0f ms, %llu waited %.2f ms (max %.0f us, %llu at the cap, %llu step-backs)\n",
             s_ps.f_locks, s_ps.f_waits, s_ps.f_wait_us / 1000.0, s_ps.f_wait_max / 1000.0,
@@ -413,6 +416,7 @@ static void pol_report(unsigned long long now)
     const unsigned long long w = s_ps.win;
     memset(&s_ps, 0, sizeof s_ps);
     s_ps.win = w;
+    return 1;
 }
 
 static int pol_host_try(sys_mutex_info* m)
@@ -530,7 +534,7 @@ static int pol_before_lock(sys_mutex_info* m, uint64_t tid, uint32_t lr, unsigne
                 fprintf(stderr, "[mutex-polite-tl] %llu polite lock (waited %llu us) since %llu in %d lr %08X sp %08X\n", t0 + w, w,
                         t0 + w - s_pol_foreign_rel_us, pol_in_code(fc), fc ? (uint32_t)fc->lr : 0, fc ? (uint32_t)fc->gpr[1] : 0);
             }
-            if (s_pol_log) { pol_stats_lock(); s_ps.p_locks++; pol_report(t0 + w); pol_stats_unlock(); }
+            if (s_pol_log) { char line[700]; pol_stats_lock(); s_ps.p_locks++; const int say = pol_report(t0 + w, line, sizeof line); pol_stats_unlock(); if (say) fputs(line, stderr); }
         }
         return 0;
     }

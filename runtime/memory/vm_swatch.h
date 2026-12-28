@@ -81,6 +81,8 @@ int vm_swatch_marks_intact(uint32_t ea, uint32_t len);
  * Cheap when no line of the span is watched (and one load when the watch is
  * off). Safe from any thread, with or without the lock-line lock held. */
 void vm_swatch_note(uint32_t ea, uint32_t len);
+/* 1 = the line of ea is watched just now (for counting in proof runs) */
+int vm_swatch_watched(uint32_t ea);
 
 /* Takes the marks off every page a write was noted on since the last call.
  * The consumer's thread, once a frame or so. */

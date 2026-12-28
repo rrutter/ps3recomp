@@ -150,6 +150,27 @@ static int  pad_lock_try(void) { return !__atomic_test_and_set(&s_poll_lock, __A
 static void pad_lock(void)     { while (!pad_lock_try()) pad_yield(); }
 static void pad_unlock(void)   { __atomic_clear(&s_poll_lock, __ATOMIC_RELEASE); }
 
+/* HS_PAD_REOPEN=1 (off by default): port 0 is what the host says, so a lost controller reads as not connected, as on a PS3. Without it port 0 is
+ * always a connected (virtual) pad. PAD_LOSE=<from>-<to> (seconds from the first poll, tests only): the controller is gone for that time. */
+static int pad_port0_real(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("HS_PAD_REOPEN"); on = e && *e == '1'; }
+    return on;
+}
+
+/* HS_PAD_MENU_BIT=1 (off by default): while the host's own menu has the controller, the game is told what a PS3 tells it while the PS3's menu has it:
+ * bit 0 of system_info in the three info calls (CELL_PAD_INFO_INTERCEPTED) and an empty answer (len 0) from cellPadGetData. Off, as before: the bit
+ * stays 0 and the last reading before the menu is repeated, so a stick or button held at that moment stays held.
+ * PAD_MENU=<from>-<to> (seconds from the first poll, tests only): the menu has the controller for that time. */
+static int s_intercepted, s_menu_test;
+static int pad_menu_bit(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("HS_PAD_MENU_BIT"); on = e && *e == '1'; }
+    return on && s_intercepted;
+}
+
 /* CELL_PAD_STATUS_ASSIGN_CHANGES: a port whose reported connection changed
  * since the title last asked (cellPadGetInfo/GetInfo2/PeriphGetInfo), as
  * libpad reports a controller plugged in or taken away. */
@@ -158,7 +179,7 @@ static int s_port_changed[PAD_MAX_HOST_PORTS];
 static void pad_track_assign(void)
 {
     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
-        const int on = s_host_state[i].connected || i == 0;   /* port 0: the virtual pad */
+        const int on = s_host_state[i].connected || (i == 0 && !pad_port0_real());   /* port 0: the virtual pad */
         if (on != s_port_reported[i]) { s_port_reported[i] = on; s_port_changed[i] = 1; }
     }
 }
@@ -348,6 +369,7 @@ static void pad_poll_host_program(void)
         p.lx = p.ly = p.rx = p.ry = 128;
         ps3recomp_host_pad_poll(i, &p);
         PadHostState* hs = &s_host_state[i];
+        if (i == 0) s_intercepted = p.intercepted != 0;
         hs->connected = p.connected;
         if (!p.connected) continue;
         const u16 b = p.buttons;
@@ -805,7 +827,7 @@ static int pad_poll_dualsense(PadHostState* hs)
             const int a = g + 6;
             for (int k = 0; k < 3; k++)
                 hs->sensor[k] = PAD_10BIT(-(float)PAD_S16(a + 2 * k) / 8192.0f * 113.0f + 512.0f);
-            /* gyro X, as before 12-09 (Russ 12-15: the 12-09 change to gyro Y "made aiming up break"; reverted). */
+            /* gyro X, as before 12-09 (12-15: the 12-09 change to gyro Y broke aiming up in play; reverted). */
             hs->sensor[3] = PAD_10BIT(-(float)PAD_S16(g) / 16.0f * (123.0f / 90.0f) + 512.0f);
 #undef PAD_S16
 #undef PAD_10BIT
@@ -1129,6 +1151,50 @@ static unsigned long long pad_now_ms(void)
 #endif
 }
 
+/* HS_PADLOG=1 (lab builds): one line per change at each station, first 5 minutes only, and every 5 s for the first 3 minutes how often the title
+ * asked and how often the answer was "new data". Stations: 1 = the console (the title program), 1b = our pad state after a poll, 2 = what
+ * cellPadGetData returned, 3 = what the game makes of it (the port's hook). Reads only. */
+extern unsigned long long ps3_qpc_us(void);
+extern unsigned long long cellGcm_flips_completed(void);
+static unsigned long long s_pl_t0;
+static int pad_log_on(void)      /* 0 off or over, 1 on */
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("HS_PADLOG"); on = e && *e == '1'; }
+    if (!on) return 0;
+    if (!s_pl_t0) s_pl_t0 = ps3_qpc_us();
+    return ps3_qpc_us() - s_pl_t0 < 3600000000ull;      /* an hour; the changes only, the 5 s lines stop after 3 minutes */
+}
+static void pad_log_state(void)
+{
+    static u16 was; static int con = -1;
+    const PadHostState* hs = &s_host_state[0];
+    if (hs->buttons == was && hs->connected == con) return;
+    if (pad_log_on())
+        fprintf(stderr, "[padlog] 1b our state: buttons %04x -> %04x, connected %d | %.3f s flip %llu\n", was, hs->buttons, hs->connected, ps3_qpc_us() / 1e6, cellGcm_flips_completed());
+    was = hs->buttons; con = hs->connected;
+}
+static void pad_log_answer(const CellPadData* data)      /* port 0 */
+{
+    static volatile int readers; static unsigned was, asks, fresh; static unsigned long long t5;
+    static _Thread_local int me;
+    if (!pad_log_on()) return;
+    const unsigned long long t = ps3_qpc_us();
+    if (!me) { me = __atomic_add_fetch(&readers, 1, __ATOMIC_RELAXED);
+        fprintf(stderr, "[padlog] 2 reader thread %d starts to ask | %.3f s flip %llu\n", me, t / 1e6, cellGcm_flips_completed()); }
+    asks++; fresh += data->len > 0;
+    const unsigned d = ((unsigned)data->button[2] << 16) | data->button[3];
+    if (d != was) {
+        fprintf(stderr, "[padlog] 2 given to the game: %08x -> %08x, %s (len %d), reader thread %d | %.3f s flip %llu\n", was, d, data->len > 0 ? "new data" : "NOTHING NEW", (int)data->len, me, t / 1e6, cellGcm_flips_completed());
+        if (data->len > 0) was = d;
+    }
+    if (!t5) t5 = t;
+    if (t - t5 >= 5000000 && t - s_pl_t0 < 180000000ull) {
+        fprintf(stderr, "[padlog] 2 in %.1f s: asked %u times, new data %u times, %d reader thread(s) so far, buttons %08x | %.3f s flip %llu\n", (t - t5) / 1e6, asks, fresh, readers, was, t / 1e6, cellGcm_flips_completed());
+        asks = fresh = 0; t5 = t;
+    }
+}
+
 static void pad_poll_backend(void)
 {
     static unsigned long long s_last_ms = 0;
@@ -1149,8 +1215,26 @@ static void pad_poll_backend(void)
 #else
     pad_poll_host_program();
 #endif
+#if !PAD_BACKEND_XINPUT && !PAD_BACKEND_SDL2
+    if (!pad_port0_real() || !ps3recomp_host_pad_poll)      /* a host program's lost controller stays lost */
+#endif
     if (!s_host_state[0].connected) pad_poll_keyboard();
+    if (pad_port0_real()) {
+        static int set = -1; static double from, to; static unsigned long long t0;
+        if (set < 0) { const char* e = getenv("PAD_LOSE"); set = e && sscanf(e, "%lf-%lf", &from, &to) == 2; t0 = now; }
+        const double at = (double)(now - t0) / 1000.0;
+        if (set && at >= from && at < to) { s_host_state[0].connected = 0; s_host_state[0].buttons = 0; }
+    }
+    {   static int set = -1; static double from, to; static unsigned long long t0;
+        if (set < 0) { const char* e = getenv("PAD_MENU"); set = e && sscanf(e, "%lf-%lf", &from, &to) == 2; t0 = now; }
+        if (set) {
+            const double at = (double)(now - t0) / 1000.0; const int m = at >= from && at < to;
+            if (m != s_menu_test) printf("[cellPad] test: the menu %s the controller at %.2f s\n", m ? "TAKES" : "gives back", at);
+            s_menu_test = m; s_intercepted = m;
+        }
+    }
     pad_track_assign();
+    pad_log_state();
     pad_unlock();
 }
 
@@ -1187,7 +1271,7 @@ s32 cellPadInit(u32 max_connect)
     /* What is there at start is the baseline; only later changes are
      * flagged CELL_PAD_STATUS_ASSIGN_CHANGES. */
     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
-        s_port_reported[i] = s_host_state[i].connected || i == 0;
+        s_port_reported[i] = s_host_state[i].connected || (i == 0 && !pad_port0_real());
         s_port_changed[i] = 0;
     }
 
@@ -1320,17 +1404,22 @@ static void pad_rec_replay(CellPadData* data)
      * the recording from <rec flip> on. Menus and loading screens take a different
      * number of frames on every run, so a recording replayed from boot goes out of
      * step on the title screen; synced at a known point (the cutscene skip into a
-     * level) it starts where the human's play started. */
+     * level) it starts where the human's play started.
+     * PAD_REPLAY_SYNC=<rec flip>@file:<path>: the same, but from the moment <path> exists: a driver that reads
+     * the screen decides, however long the menus and the loading took.
+     * PAD_REPLAY_HZ=60: from the sync on, by time at the recording's frame rate instead of by flips: a run at 27
+     * frames a second would otherwise hold a one second walk for more than two. */
     {
-        static int sync = -1; static unsigned long sync_rec; static double sync_sec; static unsigned long long t0;
+        static int sync = -1; static unsigned long sync_rec; static double sync_sec; static unsigned long long t0; static char sync_file[512];
         if (sync < 0) {
             const char* s = getenv("PAD_REPLAY_SYNC");
             sync = 0;
-            if (s && *s) { char* e; sync_rec = strtoul(s, &e, 10); if (*e == '@') { sync_sec = strtod(e + 1, 0); sync = 1; t0 = GetTickCount64(); } }
+            if (s && *s) { char* e; sync_rec = strtoul(s, &e, 10); if (!strncmp(e, "@file:", 6)) { strncpy(sync_file, e + 6, sizeof sync_file - 1); sync = 1; } else if (*e == '@') { sync_sec = strtod(e + 1, 0); sync = 1; t0 = GetTickCount64(); } }
             if (sync) { printf("[cellPad] PAD_REPLAY_SYNC: recording flip %lu at %.1f s\n", sync_rec, sync_sec); fflush(stdout); }
         }
         if (sync == 1) {
-            if (pad_clock(t0) < sync_sec) return;
+            if (sync_file[0]) { FILE* sf = fopen(sync_file, "rb"); if (!sf) return; fclose(sf); }
+            else if (pad_clock(t0) < sync_sec) return;
             sync = 2; rp_shift = (long)sync_rec - (long)flip; rp_i = 0;
             printf("[cellPad] PAD_REPLAY_SYNC: replay starts at flip %u (recording flip %lu, shift %ld)\n", flip, sync_rec, rp_shift); fflush(stdout);
         }
@@ -1348,15 +1437,21 @@ static void pad_rec_replay(CellPadData* data)
             }
         }
     }
-    const long now = (long)flip + rp_shift;
+    long now = (long)flip + rp_shift;
+    { static double hz = -1.0; static unsigned long long t_sync; static long from;
+      if (hz < 0.0) { const char* h = getenv("PAD_REPLAY_HZ"); hz = h ? atof(h) : 0.0; }
+      if (hz > 0.0) { if (!t_sync) { t_sync = GetTickCount64(); from = now; } now = from + (long)((double)(GetTickCount64() - t_sync) * hz / 1000.0); } }
     while (rp_i + 1 < rp_n && (long)rp_flip[rp_i + 1] <= now) rp_i++;
     if ((long)rp_flip[rp_i] > now) return;          /* before the first recorded state */
     memcpy(&data->button[PADREC_W0], &rp_w[rp_i * PADREC_N], sizeof(u16) * PADREC_N);
     { static int done; if (!done && rp_i + 1 == rp_n) { done = 1; printf("[cellPad] PAD_REPLAY reached its last state at flip %u\n", flip); fflush(stdout); } }
 }
 
+volatile long long g_pad_read_qpc;   /* measuring only (the port's HS_PACE_LOG): when the title last read port 0 */
 s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
 {
+    { static int s_pace = -1; if (s_pace < 0) { const char* e = getenv("HS_PACE_LOG"); s_pace = e && *e == '1'; }
+      if (s_pace && port_no == 0) { LARGE_INTEGER t; QueryPerformanceCounter(&t); g_pad_read_qpc = t.QuadPart; } }
     { static int _once = 0;
       if (!_once++) printf("[cellPad] GetData polling begins (port %u)\n", port_no); }
     if (!s_pad_initialized)
@@ -1423,7 +1518,7 @@ s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
     }
 skip_inject: ;
 
-    if (port_no >= PAD_MAX_HOST_PORTS || (!s_host_state[port_no].connected && port_no != 0)) {
+    if (port_no >= PAD_MAX_HOST_PORTS || (!s_host_state[port_no].connected && (port_no != 0 || pad_port0_real())) || pad_menu_bit()) {
         goto emit;   /* data stays zeroed -> len=0 */
     }
     /* port 0 is always a valid (virtual) pad; s_host_state[0] is neutral if no
@@ -1516,9 +1611,10 @@ skip_inject: ;
            * happens. Fire on the first poll at or after the event time and
            * hold it for a fixed number of polls, which is what a real press
            * looks like regardless of poll rate. */
+          static int hold; if (!hold) { const char* h = getenv("PAD_SCRIPT_HOLD"); hold = h && atoi(h) > 0 ? atoi(h) : 40; }   /* polls; 40 moves a menu by two rows */
           static int fired[256], held[256];
           for (int i = 0; i < n_ev; i++) {
-              if (!fired[i] && now >= ev[i].t) { fired[i] = 1; held[i] = 40; }
+              if (!fired[i] && now >= ev[i].t) { fired[i] = 1; held[i] = hold; }
               if (held[i] > 0) {
                   held[i]--;
                   data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(ev[i].mask & 0xFF);
@@ -1542,9 +1638,11 @@ skip_inject: ;
      *   echo 0x4000 > pad.txt    # CROSS
      *   echo 0x0040 4 > pad.txt  # DOWN for 4 reports (menus auto-repeat a
      *                            # long hold; the default is 40)
+     *   echo 0 8 128 200 > pad.txt  # left stick (0-255, 128 = centred) for 8
+     *                            # reports; two more numbers are the right one
      */
     { static int s_pf = -1; static char pf_path[512];
-      static unsigned held_mask = 0; static int held_n = 0;
+      static unsigned held_mask = 0; static int held_n = 0; static int held_st[4] = {-1,-1,-1,-1};
       if (s_pf < 0) { const char* e = getenv("PAD_FILE");
                       s_pf = (e && *e) ? 1 : 0;
                       if (s_pf) { strncpy(pf_path, e, sizeof pf_path - 1); pf_path[sizeof pf_path - 1] = 0; } }
@@ -1556,8 +1654,10 @@ skip_inject: ;
                   if (fgets(buf, sizeof buf, f)) {
                       char* rest;
                       unsigned m = (unsigned)strtoul(buf, &rest, 0);
-                      int n = (int)strtol(rest, 0, 0);
-                      if (m) { held_mask = m; held_n = n > 0 ? n : 40;
+                      int n = (int)strtol(rest, &rest, 0), st[4] = {-1,-1,-1,-1};
+                      int ns = sscanf(rest, "%d %d %d %d", &st[0], &st[1], &st[2], &st[3]);
+                      if (m || ns >= 2) { for (int k = 0; k < 4; k++) held_st[k] = ns >= 2 && st[k] >= 0 && st[k] < 256 ? st[k] : -1;
+                               held_mask = m; held_n = n > 0 ? n : 40;
                                printf("[cellPad] PAD_FILE press 0x%04X\n", m); fflush(stdout); }
                   }
                   fclose(f);
@@ -1566,6 +1666,8 @@ skip_inject: ;
           }
           if (held_n > 0) {
               if (data->len > 0) held_n--;
+              if (held_st[0] >= 0) { hs->analog_lx = (u8)held_st[0]; hs->analog_ly = (u8)held_st[1]; hs->connected = 1; }
+              if (held_st[2] >= 0 && held_st[3] >= 0) { hs->analog_rx = (u8)held_st[2]; hs->analog_ry = (u8)held_st[3]; hs->connected = 1; }
               data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(held_mask & 0xFF);
               data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((held_mask >> 8) & 0xFF); }
       } }
@@ -1669,7 +1771,7 @@ skip_inject: ;
          * = tipped right, up = nose up, centred = level (the same 512/399/512
          * at-rest words as before). The left stick, not the right: while Kai
          * aims she stands still, but the right stick zooms her aim and, outside
-         * aiming, makes her evade (Russ, PS5, 12-20). The stick itself still
+         * aiming, makes her evade (played on the PS5, 12-20). The stick itself still
          * goes to the game unchanged; the game ignores tilt outside aftertouch.
          * Words as the real DS3 reads them (12-09 logger: ~113 counts per g,
          * full left ax 396, nose up az ~592-619): gravity components of the
@@ -1757,7 +1859,13 @@ emit:
      * attack firing once.
      *
      * PAD_ALWAYS_CHANGE=1 restores the old always-a-packet behaviour. */
-    if (port_no == 0) pad_rec_replay(data);
+    if (port_no == 0 && !pad_menu_bit()) pad_rec_replay(data);
+    if (port_no == 0 && data->len > 0) { extern void (*volatile g_fight_pad)(unsigned short*); void (*f)(unsigned short*) = g_fight_pad; if (f) f(&data->button[PADREC_W0]); }
+    if (port_no == 0) {     /* PAD_MENU without the bit: the last reading again and again, which is what the PS5 title gives while its menu has the pad */
+        static CellPadData s_before;
+        if (!s_menu_test) s_before = *data; else if (!pad_menu_bit()) *data = s_before;
+    }
+    if (port_no == 0) pad_log_answer(data);
     {
         unsigned int ea = (unsigned int)(uintptr_t)data_guest;
         vm_write32((unsigned long long)ea + 0, (unsigned int)data->len);   /* len (s32) */
@@ -1796,18 +1904,18 @@ s32 cellPadGetInfo(CellPadInfo2* info)
      * and have to answer the same way. */
     u32 connected = 0;
     for (u32 i = 0; i < s_max_connect && i < PAD_MAX_HOST_PORTS; i++)
-        if (s_host_state[i].connected || i == 0) connected++;
+        if (s_host_state[i].connected || (i == 0 && !pad_port0_real())) connected++;
 
     vm_write32(gaddr + 0x00, s_max_connect);
     vm_write32(gaddr + 0x04, connected);
-    vm_write32(gaddr + 0x08, 0);                       /* system_info */
+    vm_write32(gaddr + 0x08, pad_menu_bit() ? 1u : 0u);    /* system_info: CELL_PAD_INFO_INTERCEPTED */
     /* CellPadInfo (v1) sizes its arrays by CELL_MAX_PADS = 127, not by the 7
      * ports: vendor_id[127] @0x0C, product_id[127] @0x10A, status[127] @0x208.
      * Packed for 7 ports, status landed at 0x28 and GH3 -- which reads
      * info+0x208+port -- saw port 0 disconnected and never polled the pad. */
     for (u32 i = 0; i < CELL_PAD_MAX_PORT_NUM; i++) {
         int on = (i < s_max_connect && i < PAD_MAX_HOST_PORTS &&
-                  (s_host_state[i].connected || i == 0));
+                  (s_host_state[i].connected || (i == 0 && !pad_port0_real())));
         vm_write16(gaddr + 0x00C + i * 2, on ? 0x054C : 0);   /* vendor: Sony  */
         vm_write16(gaddr + 0x10A + i * 2, on ? 0x0268 : 0);   /* product: DS3  */
         vm_write8(gaddr + 0x208 + i, (u8)((on ? CELL_PAD_STATUS_CONNECTED : 0) | pad_status_take(i)));
@@ -1830,13 +1938,14 @@ s32 cellPadGetInfo2(CellPadInfo2* info_guest)
     CellPadInfo2 _in; CellPadInfo2* info = &_in;
     memset(info, 0, sizeof(CellPadInfo2));
     info->max_connect = s_max_connect;
+    info->system_info = pad_menu_bit() ? 1u : 0u;
 
     u32 connected = 0;
     for (u32 i = 0; i < s_max_connect && i < PAD_MAX_HOST_PORTS; i++) {
         /* Always present a virtual pad on port 0 (standard emulator behavior) so
          * boot flows that block until a controller is connected can proceed even
          * with no physical device attached. */
-        if (s_host_state[i].connected || i == 0) {
+        if (s_host_state[i].connected || (i == 0 && !pad_port0_real())) {
             info->port_status[i]       = CELL_PAD_STATUS_CONNECTED | pad_status_take(i);
             info->port_setting[i]      = s_port_setting[i];
             info->device_capability[i] = CELL_PAD_CAPABILITY_PS3_CONFORMITY
@@ -1885,13 +1994,13 @@ s32 cellPadPeriphGetInfo(CellPadPeriphInfo* info_guest)
     CellPadPeriphInfo _in; CellPadPeriphInfo* info = &_in;
     memset(info, 0, sizeof(CellPadPeriphInfo));
     info->max_connect = s_max_connect;
-    info->system_info = 0;
+    info->system_info = pad_menu_bit() ? 1u : 0u;
 
     u32 connected = 0;
     for (u32 i = 0; i < s_max_connect && i < CELL_PAD_MAX_PORT_NUM; i++) {
         /* Same virtual-pad-on-port-0 rule as cellPadGetInfo2, so both views of
          * the ports agree (a game that cross-checks them must see one truth). */
-        if ((i < PAD_MAX_HOST_PORTS && s_host_state[i].connected) || i == 0) {
+        if ((i < PAD_MAX_HOST_PORTS && s_host_state[i].connected) || (i == 0 && !pad_port0_real())) {
             info->port_status[i]       = CELL_PAD_STATUS_CONNECTED | pad_status_take(i);
             info->port_setting[i]      = s_port_setting[i];
             info->device_capability[i] = CELL_PAD_CAPABILITY_PS3_CONFORMITY

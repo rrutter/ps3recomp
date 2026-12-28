@@ -863,7 +863,7 @@ def load_insn_patches(path: str) -> dict[int, tuple[int, int, str]]:
                       "note": "..."}, ...]}
 
     -> {addr: (orig, new, guard)}."""
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         spec = json.load(f)
     out: dict[int, tuple[int, int, str]] = {}
     for e in spec.get("patches", []):
@@ -4334,13 +4334,13 @@ class PPULifter:
         unchanged file keeps its mtime and the build leaves its object alone.
         Returns True when the file was written."""
         try:
-            with open(path, "r") as f:
+            with open(path, "r", encoding="utf-8") as f:
                 if f.read() == text:
                     return False
         except OSError:
             pass
         tmp = path + ".tmp"
-        with open(tmp, "w") as f:
+        with open(tmp, "w", encoding="utf-8") as f:
             f.write(text)
         os.replace(tmp, path)
         return True
@@ -5160,7 +5160,7 @@ def main() -> None:
     # and the lifter below.
     hle_stubs: dict[int, int] = {}
     if args.hle_stubs:
-        with open(args.hle_stubs) as _hf:
+        with open(args.hle_stubs, encoding="utf-8") as _hf:
             for _e in json.load(_hf):
                 hle_stubs[int(str(_e["stub"]), 0)] = int(str(_e["nid"]), 0) & 0xFFFFFFFF
 
@@ -5201,7 +5201,7 @@ def main() -> None:
 
     # Get function boundaries
     if args.functions:
-        with open(args.functions) as f:
+        with open(args.functions, encoding="utf-8") as f:
             func_list = json.load(f)
         func_bounds = [(int(str(e["start"]), 0), int(str(e["end"]), 0)) for e in func_list]
     else:
@@ -5660,7 +5660,7 @@ def main() -> None:
     # generated functions with meaningful names as comments.
     if args.names:
         import json as _json
-        with open(args.names) as nf:
+        with open(args.names, encoding="utf-8") as nf:
             nm = _json.load(nf)
         loaded = 0
         for k, v in nm.items():

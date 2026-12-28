@@ -569,6 +569,7 @@ int64_t sys_fs_open(ppu_context* ctx)
     fs_slot_unlock();
 
     fprintf(stderr, "[sys_fs] open OK: %s\n", host_path);
+    { extern void (*volatile g_fight_open)(const char*); void (*f)(const char*) = g_fight_open; if (f) f(host_path); }   /* the port's fight recorder, NULL without it */
 
     /* FD is slot + 3 (reserve 0=stdin, 1=stdout, 2=stderr) */
     int32_t fd = slot + 3;

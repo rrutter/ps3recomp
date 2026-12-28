@@ -156,6 +156,8 @@ extern uint8_t* vm_base;
  * not map 64 KiB units over it. Weak, so one definition however many units
  * include this header. */
 __attribute__((weak)) uint32_t g_vm_premap_end = 0;
+/* A second block of that kind, [lo, hi): the RSX's local memory, mapped for the GPU too (HS_GEO, port/main.cpp). */
+__attribute__((weak)) uint32_t g_vm_premap_gfx_lo = 0, g_vm_premap_gfx_hi = 0;
 static inline int vm__mprotect_pages(uint32_t addr, uint32_t size, int prot)
 {
     if (prot == PROT_NONE) return 0;
@@ -164,6 +166,11 @@ static inline int vm__mprotect_pages(uint32_t addr, uint32_t size, int prot)
     const uint64_t a1 = ((uint64_t)addr + size + u - 1u) & ~(u - 1u);
     if (a1 <= g_vm_premap_end) return 0;          /* wholly inside the premapped block */
     if (a0 < g_vm_premap_end) a0 = g_vm_premap_end;
+    if (g_vm_premap_gfx_hi && a0 < g_vm_premap_gfx_hi && a1 > g_vm_premap_gfx_lo) {      /* only what lies beside the block */
+        if (a0 < g_vm_premap_gfx_lo && vm__mprotect_pages((uint32_t)a0, (uint32_t)(g_vm_premap_gfx_lo - a0), prot)) return -1;
+        if (a1 <= g_vm_premap_gfx_hi) return 0;
+        a0 = g_vm_premap_gfx_hi;
+    }
     const int p = ((prot & PROT_READ) ? PS5_SHM_READ : 0) | ((prot & PROT_WRITE) ? PS5_SHM_WRITE : 0);
     return ps5_vrange_commit(vm_base + a0, (size_t)(a1 - a0), p) == 0 ? 0 : -1;
 }

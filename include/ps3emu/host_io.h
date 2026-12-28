@@ -44,6 +44,7 @@ typedef struct ps3recomp_host_pad {
     uint8_t  l2, r2;                  /* 0..255 */
     int      has_motion;              /* sensor[] is valid */
     uint16_t sensor[4];               /* SIXAXIS: accel X, Y, Z, gyro yaw; 512 = rest, ~113 per g */
+    int      intercepted;             /* the host's own menu has the controller (cellPad.c, HS_PAD_MENU_BIT) */
 } ps3recomp_host_pad;
 
 extern void (*ps3recomp_host_pad_poll)(int port, ps3recomp_host_pad* out);

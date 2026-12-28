@@ -13,6 +13,11 @@ if(MINGW)
     # clang-cl (the gold build) has no errno from math functions, so sqrtf and friends
     # stay single instructions; the GNU target's default would turn them into calls.
     add_compile_options(-fno-math-errno)
+    # MinGW ignores __declspec(thread): the variable is silently shared by all threads. Use __thread
+    # there; an ignored attribute stops the build.
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+        add_compile_options(-Werror=unknown-attributes)
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -106,8 +111,11 @@ if(PS3RECOMP_RSX_VULKAN)
             "-DPS3RECOMP_VULKAN_INCLUDE_DIR=<dir containing vulkan/vulkan.h>")
     endif()
     list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vulkan_backend.c")
+    list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_gpu_probe.c")
+    list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_geo_probe.c")
     # HLSL -> SPIR-V for guest programs: a stub unless glslang is found below.
     list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_spirv.cpp")
+    list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_spirv_maker.cpp")
 endif()
 
 # The Metal backend is Objective-C and Apple-only, so it is added explicitly
@@ -403,6 +411,19 @@ endif()
 # libs/video/rsx_shader_spirv.cpp is a stub and the Vulkan backend stays on
 # its fixed-function path.
 if(PS3RECOMP_RSX_VULKAN)
+    # The translator's identity for its disk cache: a hash of its two files, as
+    # for MSL above. Line ends are left out, so every checkout gives the same one.
+    set(_spv_text)
+    foreach(_f rsx_shader_spirv.cpp rsx_shader_spirv.h)
+        file(READ "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/${_f}" _t)
+        string(REPLACE "\r" "" _t "${_t}")
+        string(APPEND _spv_text "${_t}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/${_f}")
+    endforeach()
+    string(SHA256 _spv_id "${_spv_text}")
+    string(SUBSTRING "${_spv_id}" 0 20 _spv_id)
+    set(_spv_defs PS3RECOMP_HAVE_SPIRV_TRANSLATION=1 "PS3RECOMP_SPIRV_TRANSLATOR_ID=\"${_spv_id}\"")
     # The lookup above is POSIX-only (it also serves the Metal translation);
     # the opt-in Windows Vulkan backend looks glslang up on its own.
     if(WIN32 AND NOT glslang_FOUND)
@@ -411,7 +432,8 @@ if(PS3RECOMP_RSX_VULKAN)
     if(glslang_FOUND AND TARGET glslang::glslang AND TARGET glslang::SPIRV)
         set_source_files_properties(
             "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_spirv.cpp"
-            PROPERTIES COMPILE_DEFINITIONS PS3RECOMP_HAVE_SPIRV_TRANSLATION=1)
+            "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_spirv_maker.cpp"
+            PROPERTIES COMPILE_DEFINITIONS "${_spv_defs}")
         target_link_libraries(ps3recomp_runtime PRIVATE glslang::glslang glslang::SPIRV)
         if(TARGET glslang::glslang-default-resource-limits)
             target_link_libraries(ps3recomp_runtime PRIVATE
@@ -429,7 +451,8 @@ if(PS3RECOMP_RSX_VULKAN)
         file(TO_CMAKE_PATH "${_vksdk}" _vksdk)
         set_source_files_properties(
             "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_spirv.cpp"
-            PROPERTIES COMPILE_DEFINITIONS PS3RECOMP_HAVE_SPIRV_TRANSLATION=1)
+            "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_spirv_maker.cpp"
+            PROPERTIES COMPILE_DEFINITIONS "${_spv_defs}")
         target_include_directories(ps3recomp_runtime PRIVATE "${_vksdk}/Include")
         foreach(_l glslang glslang-default-resource-limits SPIRV MachineIndependent
                    OSDependent GenericCodeGen SPIRV-Tools-opt SPIRV-Tools)
@@ -444,7 +467,8 @@ if(PS3RECOMP_RSX_VULKAN)
         # package to find there). Static libraries, linked directly.
         set_source_files_properties(
             "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_spirv.cpp"
-            PROPERTIES COMPILE_DEFINITIONS PS3RECOMP_HAVE_SPIRV_TRANSLATION=1)
+            "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_spirv_maker.cpp"
+            PROPERTIES COMPILE_DEFINITIONS "${_spv_defs}")
         target_include_directories(ps3recomp_runtime PRIVATE "${PS3RECOMP_GLSLANG_ROOT}/include")
         set(_gl_libs)
         foreach(_l glslang SPIRV glslang-default-resource-limits MachineIndependent OSDependent GenericCodeGen)
@@ -978,6 +1002,7 @@ if(UNIX)
             add_executable(test_vulkan_direct_present
                 libs/video/tests/test_vulkan_direct_present.c
                 libs/video/rsx_shader_spirv.cpp
+                libs/video/rsx_shader_spirv_maker.cpp
                 libs/video/rsx_draw_engine.c
                 libs/video/rsx_dispatch.c
                 libs/video/rsx_vertex_compact.c

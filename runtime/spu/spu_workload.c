@@ -6,6 +6,7 @@
  * spu_workload_dispatch(); the registry is populated by the title's lifted set.
  */
 #include "spu_workload.h"
+#include "../platform/freeze_watch.h"   /* ps3_rep */
 #include "spu_lifted_job.h"   /* spu_run_lifted_job */
 #include "../ps3_log.h"      /* ps3_log_verbose */
 #include <stdio.h>
@@ -286,7 +287,128 @@ static uint64_t spu_workload_content_hash(const uint8_t* p, size_t n)
     for (; i < n; ++i) r = (r ^ p[i]) * 0x100000001B3ull;
     return r;
 }
+/* ---- SPU_IMAGE_WATCH=1 (2026-12-25, default off): an image nothing wrote to is not hashed again ----
+ * Hashing the image (147 KB for a Havok task) is most of what a task start costs. The software write watch
+ * (runtime/memory/vm_swatch.h) knows of every write to guest memory, so an image it calls clean still has the bytes its last hash
+ * read. As its header asks, a fresh watch is not believed at once: the image is hashed again at least 50 ms later, and only if that
+ * found the same bytes and no write was noted is the watch trusted. A noted write to any page of the image sends it back to the
+ * start (hash, watch, hash); one whose pages are written again and again is given up and hashed as before.
+ * SPU_IMAGE_WATCH=2 (the proof): the image is hashed every time as well, and an answer that would have been wrong is counted
+ * ("[spu-image] ... N DIFFERENT") and not used. SPU_IMAGE_WATCH_SELFTEST=1 (with 2): every 1000th answer is spoiled, which must be
+ * counted, and every 1000th start notes a write to the image, which must send it back to the start.
+ * SPU_IMAGE_WATCH_AB=<s> (with 1): on and off in turns of s seconds. Every 10 s "[spu-image] ... us a check": what a task start's check costs.
+ * g_spu_image_watch may be switched while the game runs. Needs the watch to be on (the RSX engine turns it on). */
+#include "../memory/vm_swatch.h"
+extern unsigned long long ps3_qpc_us(void);
+int g_spu_image_watch = -1;
+static uint64_t spu_workload_fingerprint_hashed(const uint8_t* image, size_t n, uint64_t* content_out);
+static uint64_t spu_workload_fingerprint_watched(const uint8_t* image, size_t n)
+{
+    enum { IW_SLOTS = 8, IW_GIVE_UP = 64 };
+    /* seq: odd while a thread changes the slot. Readers take the slot only if seq stood still. */
+    static struct { uint32_t seq, epoch, trusted, rewrites; const uint8_t* image; size_t n; uint64_t content, fp, armed_us; } s_iw[IW_SLOTS];
+    static uint32_t s_next, s_busy;
+    static unsigned long long s_starts, s_short, s_bad, s_back, s_said;
+    static int s_self;
+    int mode = __atomic_load_n(&g_spu_image_watch, __ATOMIC_RELAXED);
+    if (mode < 0) {
+        const char* e = getenv("SPU_IMAGE_WATCH"); mode = e ? atoi(e) : 0; if (mode < 0 || mode > 2) mode = 0;
+        e = getenv("SPU_IMAGE_WATCH_SELFTEST"); s_self = mode == 2 && e && *e == '1';
+        if (mode) fprintf(stderr, "[spu-image] SPU_IMAGE_WATCH=%d%s\n", mode, s_self ? ", self test" : "");
+        int was = -1; __atomic_compare_exchange_n(&g_spu_image_watch, &was, mode, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    }
+    extern uint8_t* vm_base;
+    if (!mode || !vm_swatch_active() || image < vm_base || (uint64_t)(image - vm_base) + n > 0x100000000ull)
+        return spu_workload_fingerprint_hashed(image, n, NULL);
+
+    const uint32_t ea = (uint32_t)(image - vm_base);
+    const unsigned long long k = __atomic_add_fetch(&s_starts, 1, __ATOMIC_RELAXED);
+    if (s_self && k % 1000 == 500) vm_swatch_note(ea, (uint32_t)n);
+    int at = -1, hit = 0; uint64_t want = 0, want_content = 0;
+    for (int i = 0; i < IW_SLOTS && at < 0; i++) {
+        const uint32_t q = __atomic_load_n(&s_iw[i].seq, __ATOMIC_ACQUIRE);
+        if ((q & 1) || s_iw[i].image != image || s_iw[i].n != n) continue;
+        at = i; want = s_iw[i].fp; want_content = s_iw[i].content;
+        hit = s_iw[i].trusted && vm_swatch_clean_since(ea, (uint32_t)n, s_iw[i].epoch);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&s_iw[i].seq, __ATOMIC_RELAXED) != q) hit = 0;
+    }
+    if (hit) {
+        const unsigned long long h = __atomic_add_fetch(&s_short, 1, __ATOMIC_RELAXED);
+        if (mode == 1) return want;
+        uint64_t content; const uint64_t fp = spu_workload_fingerprint_hashed(image, n, &content);
+        if (s_self && h % 1000 == 0) want ^= 1;
+        if (fp != want || content != want_content) __atomic_add_fetch(&s_bad, 1, __ATOMIC_RELAXED);
+        if (h == 100 || h % 5000 == 0)
+            fprintf(stderr, "[spu-image] %llu task starts, %llu answered by the watch, %llu DIFFERENT, sent back by a write %llu\n",
+                    k, h, __atomic_load_n(&s_bad, __ATOMIC_RELAXED), __atomic_load_n(&s_back, __ATOMIC_RELAXED));
+        return fp;
+    }
+    /* The full way, and one thread at a time looks after the slot. */
+    if (__atomic_exchange_n(&s_busy, 1, __ATOMIC_ACQUIRE)) return spu_workload_fingerprint_hashed(image, n, NULL);
+    int have = 0;
+    for (at = 0; at < IW_SLOTS; at++) if (s_iw[at].image == image && s_iw[at].n == n) { have = 1; break; }
+    if (!have) at = (int)(s_next++ % IW_SLOTS);
+    uint64_t content, fp;
+    const unsigned long long now = ps3_qpc_us();
+    if (have && s_iw[at].epoch && vm_swatch_clean_since(ea, (uint32_t)n, s_iw[at].epoch)) {
+        /* watched, no write noted: the second look */
+        fp = spu_workload_fingerprint_hashed(image, n, &content);
+        if (!s_iw[at].trusted && now - s_iw[at].armed_us >= 50000 && content == s_iw[at].content &&
+            vm_swatch_clean_since(ea, (uint32_t)n, s_iw[at].epoch)) {
+            __atomic_add_fetch(&s_iw[at].seq, 1, __ATOMIC_ACQ_REL);
+            s_iw[at].fp = fp; s_iw[at].trusted = 1;
+            __atomic_add_fetch(&s_iw[at].seq, 1, __ATOMIC_RELEASE);
+            if (__atomic_add_fetch(&s_said, 1, __ATOMIC_RELAXED) <= 8)
+                fprintf(stderr, "[spu-image] image 0x%08X, %u bytes: unchanged for %llu ms, the watch answers from now on\n", ea, (unsigned)n, (now - s_iw[at].armed_us) / 1000);
+        } else if (content != s_iw[at].content) s_iw[at].epoch = 0;         /* the late store the header names: start again */
+    } else {
+        if (have && s_iw[at].epoch) { s_iw[at].rewrites++; __atomic_add_fetch(&s_back, 1, __ATOMIC_RELAXED); }
+        const uint32_t rewrites = have ? s_iw[at].rewrites : 0;
+        __atomic_add_fetch(&s_iw[at].seq, 1, __ATOMIC_ACQ_REL);
+        s_iw[at].trusted = 0; s_iw[at].epoch = 0; s_iw[at].rewrites = rewrites; s_iw[at].image = image; s_iw[at].n = n;
+        const uint32_t epoch = rewrites < IW_GIVE_UP || s_self ? vm_swatch_arm(ea, (uint32_t)n) : 0;     /* first the watch, then the bytes */
+        fp = spu_workload_fingerprint_hashed(image, n, &content);
+        s_iw[at].content = content; s_iw[at].fp = fp; s_iw[at].armed_us = now; s_iw[at].epoch = epoch;
+        __atomic_add_fetch(&s_iw[at].seq, 1, __ATOMIC_RELEASE);
+        if (have && rewrites == IW_GIVE_UP && !s_self) fprintf(stderr, "[spu-image] image 0x%08X: its pages are written too often, hashed as before\n", ea);
+    }
+    __atomic_store_n(&s_busy, 0, __ATOMIC_RELEASE);
+    return fp;
+}
+#if defined(_MSC_VER)
+#  include <intrin.h>
+#else
+#  include <x86intrin.h>
+#endif
+/* the turns and the cost of a check, by the same clock as every other switch's turns */
 static uint64_t spu_workload_fingerprint_cached(const uint8_t* image, size_t n)
+{
+    static int s_set = -1, s_ab, s_cost; static uint32_t s_n[2]; static unsigned long long s_us[2], s_next;
+    if (__builtin_expect(s_set < 0, 0)) {
+        const char* e = getenv("SPU_IMAGE_WATCH"), *a = getenv("SPU_IMAGE_WATCH_AB");
+        s_ab = e && atoi(e) == 1 && a && atoi(a) > 0 ? atoi(a) : 0; s_cost = e && atoi(e) > 0;
+        if (s_ab) fprintf(stderr, "[spu-image] on and off in turns of %d s\n", s_ab);
+        s_set = 1;
+    }
+    if (!s_cost) return spu_workload_fingerprint_watched(image, n);
+    const unsigned long long t0 = ps3_qpc_us();
+    if (s_ab && __atomic_load_n(&g_spu_image_watch, __ATOMIC_RELAXED) >= 0) {
+        const int on = !((t0 / 1000000ull / (unsigned)s_ab) & 1);
+        if (__atomic_exchange_n(&g_spu_image_watch, on, __ATOMIC_RELAXED) != on) fprintf(stderr, "[spu-image-ab] %s\n", on ? "on" : "off");
+    }
+    const int k = __atomic_load_n(&g_spu_image_watch, __ATOMIC_RELAXED) > 0;
+    const uint64_t c0 = __rdtsc(), fp = spu_workload_fingerprint_watched(image, n), c = __rdtsc() - c0;
+    __atomic_add_fetch(&s_n[k], 1, __ATOMIC_RELAXED); __atomic_add_fetch(&s_us[k], c, __ATOMIC_RELAXED);
+    unsigned long long nx = __atomic_load_n(&s_next, __ATOMIC_RELAXED);
+    if (t0 >= nx && __atomic_compare_exchange_n(&s_next, &nx, (t0 / 10000000ull + 1) * 10000000ull, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && nx) {
+        const uint32_t a = __atomic_exchange_n(&s_n[1], 0, __ATOMIC_RELAXED), b = __atomic_exchange_n(&s_n[0], 0, __ATOMIC_RELAXED);
+        const unsigned long long x = __atomic_exchange_n(&s_us[1], 0, __ATOMIC_RELAXED), y = __atomic_exchange_n(&s_us[0], 0, __ATOMIC_RELAXED);
+        fprintf(stderr, "[spu-image] 10 s: %u task starts with the watch, %.0f cycles a check; %u without, %.0f cycles\n", a, a ? (double)x / a : 0.0, b, b ? (double)y / b : 0.0);
+    }
+    return fp;
+}
+static uint64_t spu_workload_fingerprint_hashed(const uint8_t* image, size_t n, uint64_t* content_out)
 {
     enum { SLOTS = 8 };
     static struct { const uint8_t* image; size_t n; uint64_t content, fp; } s_fp[SLOTS];
@@ -301,6 +423,7 @@ static uint64_t spu_workload_fingerprint_cached(const uint8_t* image, size_t n)
 #define FP_UNLOCK() pthread_mutex_unlock(&s_fp_lock)
 #endif
     const uint64_t content = spu_workload_content_hash(image, n);
+    if (content_out) *content_out = content;
     FP_LOCK();
     for (unsigned i = 0; i < SLOTS; ++i)
         if (s_fp[i].image == image && s_fp[i].n == n && s_fp[i].content == content) {
@@ -411,6 +534,7 @@ typedef struct {
     unsigned long long  t_dispatch_us;  /* SPU_TASK_STATS: when the PPU dispatched it */
     uint64_t            t_ft_dispatch;  /* event trace (ps3_ftrace.h): the same moment on its clock, 0 = trace off */
     spu_task_pool_item  pool_item;    /* PS3RECOMP_SPU_TASK_POOL hand-off */
+    int                 counted;      /* in g_spu_task_waiting until its first instruction here */
     void*               free_next;    /* the job free list (spu_async_job_get / _put) */
 } spu_async_job;
 
@@ -427,6 +551,24 @@ static int spu_job_pool_on(void)
     static int v = -1;
     if (v < 0) { const char* e = getenv("SPU_JOB_POOL"); v = !(e && *e == '0'); }
     return v;
+}
+extern unsigned long long ps3_qpc_us(void);
+/* Taskset tasks handed to a host thread that has not begun to run them: ready, but not on a processor yet. A task that polls or
+ * sleeps inside its own run is not counted. Kept only while someone asks (WWSJOB_TASK_FIRST sets the hook). */
+volatile int g_spu_task_waiting;
+void (*volatile g_spu_task_started_hook)(unsigned long long waited_us);
+static void spu_task_count_in(spu_async_job* j)
+{
+    j->counted = j->taskset_ea && g_spu_task_started_hook;
+    if (j->counted) __atomic_add_fetch(&g_spu_task_waiting, 1, __ATOMIC_SEQ_CST);
+}
+static void spu_task_count_out(spu_async_job* j, int started)
+{
+    if (!j->counted) return;
+    j->counted = 0;
+    __atomic_sub_fetch(&g_spu_task_waiting, 1, __ATOMIC_SEQ_CST);
+    void (*h)(unsigned long long) = g_spu_task_started_hook;
+    if (h) h(started && j->t_dispatch_us ? ps3_qpc_us() - j->t_dispatch_us : 0);
 }
 static spu_async_job* spu_async_job_get(void)
 {
@@ -569,7 +711,18 @@ static uint8_t* ts_running(uint32_t taskset_ea)
     for (int i = 0; i < TS_TRACK; i++) if (!s_ts_run[i].ea) { s_ts_run[i].ea = taskset_ea; return s_ts_run[i].running; }
     return NULL;
 }
-static void ts_lock(void)   { while (InterlockedExchange(&s_ts_lock, 1)) Sleep(0); }
+/* SPU_TASK_PROBE (spu_tprobe.h, spu_channels.c): measures only; each is one load when off */
+extern unsigned long long ps3_qpc_us(void);
+extern volatile int g_spu_tp;
+extern void spu_tp_begin(uint32_t image); extern void spu_tp_end(void); extern void spu_tp_mark(int k);
+extern uint64_t spu_tp_clock(void); extern void spu_tp_started(int what, uint64_t t0, uint32_t image);
+extern void spu_tp_direct(int on);
+static void ts_lock(void)
+{
+    const uint64_t tp0 = g_spu_tp > 0 ? spu_tp_clock() : 0;
+    while (InterlockedExchange(&s_ts_lock, 1)) Sleep(0);
+    if (tp0) spu_tp_started(2, tp0, 0);
+}
 static void ts_unlock(void) { InterlockedExchange(&s_ts_lock, 0); }
 
 static void spu_taskset_mark(uint32_t taskset_ea, uint32_t t, int on)
@@ -708,6 +861,130 @@ static int spu_ls_reuse_on(void)
     return v;
 }
 
+/* SPU_TASK_LS_DIRECT=1 (default off; _AB=<s>: turns): a task runs in the memory its image was loaded into.
+ * Without it the 256 KB are cleared inside the context, copied in, and copied out again after the program for nobody:
+ * the task's own memory is cleared for the next task before anything reads it. The program sees the same bytes at the
+ * same addresses. Not for a taskset with a persistent local store, nor with SPU_LS_DUMP. */
+static int spu_ls_direct_now(void)
+{
+    static int v = -1, ab;
+    if (__builtin_expect(v < 0, 0)) {
+        const char* a = getenv("SPU_TASK_LS_DIRECT_AB"); ab = a ? atoi(a) : 0;
+        const char* e = getenv("SPU_TASK_LS_DIRECT"); v = (e && *e == '1') || ab > 0;
+        if (v) fprintf(stderr, "[ls-direct] SPURS tasks run in their loaded memory, no copies%s\n", ab > 0 ? " (in turns)" : "");
+    }
+    if (!v || ab <= 0) return v;
+    const int on = (int)((ps3_qpc_us() / 1000000ull / (unsigned)ab) & 1ull);
+    static volatile int s_said = -1;
+    if (s_said != on) { s_said = on; fprintf(stderr, "[ls-direct] %s\n", on ? "on" : "off"); }
+    return on;
+}
+/* A finished task's memory waits here for the next one (SPU_TASK_LS_DIRECT): the clear is the same, the allocation is not. */
+static uint8_t* volatile s_ls_kept[8];
+/* 128-byte aligned (a lock line is), with room behind it, cleared */
+static uint8_t* spu_ls_new(int keep)
+{
+    if (keep) for (int i = 0; i < 8; i++) {
+        uint8_t* k = s_ls_kept[i] ? __atomic_exchange_n(&s_ls_kept[i], NULL, __ATOMIC_ACQUIRE) : NULL;
+        if (k) { memset(k, 0, SPU_LS_SIZE + 4096); return k; }
+    }
+#ifdef _WIN32
+    void* m = _aligned_malloc(SPU_LS_SIZE + 4096, 128);
+#else
+    void* m = NULL; if (posix_memalign(&m, 128, SPU_LS_SIZE + 4096)) m = NULL;
+#endif
+    if (m) memset(m, 0, SPU_LS_SIZE + 4096);
+    return (uint8_t*)m;
+}
+static void spu_ls_free(uint8_t* ls, int keep)
+{
+    if (keep) for (int i = 0; i < 8; i++) {
+        uint8_t* none = NULL;
+        if (!s_ls_kept[i] && __atomic_compare_exchange_n(&s_ls_kept[i], &none, ls, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return;
+    }
+#ifdef _WIN32
+    _aligned_free(ls);
+#else
+    free(ls);
+#endif
+}
+
+/* SPU_TASK_READY=1 (default off; _AB=<s>: turns; needs SPU_TASK_LS_DIRECT): a finished task's memory is cleared and
+ * loaded with the same image again after the task has left its place, for the next task of that image. The task gets the
+ * bytes it would have got: cleared, then the image; the image was matched by its content when the task was sent out.
+ * =2: every prepared memory is compared with a fresh load. No lock, nothing waits: a slot that is taken is skipped. */
+#define SPU_RDY 12
+static struct { volatile int st; int image_id; const uint8_t* image; size_t size; uint32_t entry; uint8_t* ls; } s_rdy[SPU_RDY];   /* st 0 empty, 1 in someone's hands, 2 ready */
+static volatile unsigned s_rdy_hit, s_rdy_miss, s_rdy_cmp, s_rdy_bad;
+/* SPU_TASK_START_FLUSH=1 / _AB=<s>: the log flush at every SPURS task start that went away with flight 219. A test of whether its
+ * delay kept the tasks of flights 206 to 218 out of the full-slot trap (docs/lab_freezes.md of the port). "[start-flush] on|off" */
+static int spu_task_flush_now(void)
+{
+    static int v = -1, ab; static volatile int s_said = -1;
+    if (v < 0) { const char* a = getenv("SPU_TASK_START_FLUSH_AB"); ab = a ? atoi(a) : 0; const char* e = getenv("SPU_TASK_START_FLUSH"); v = (e && *e == '1') || ab > 0; }
+    if (!v || ab <= 0) return v;
+    const int on = !((ps3_qpc_us() / 1000000ull / (unsigned)ab) & 1ull);      /* on while SPU_TASK_LS_DIRECT_AB of the same length is off: the two together are "as before flight 216" */
+    if (__atomic_exchange_n(&s_said, on, __ATOMIC_RELAXED) != on) fprintf(stderr, "[start-flush] %s\n", on ? "on" : "off");
+    return on;
+}
+static int spu_task_ready_now(void)
+{
+    static int v = -1, ab;
+    if (__builtin_expect(v < 0, 0)) {
+        const char* a = getenv("SPU_TASK_READY_AB"); ab = a ? atoi(a) : 0;
+        const char* e = getenv("SPU_TASK_READY"); const int n = e ? atoi(e) : 0; v = n > 0 ? n : ab > 0;
+        if (v) fprintf(stderr, "[task-ready] the next SPURS task's memory is prepared ahead%s%s\n", ab > 0 ? " (in turns)" : "", v == 2 ? ", each compared" : "");
+    }
+    if (!v || !spu_ls_direct_now()) return 0;
+    if (ab <= 0) return v;
+    const int on = (int)((ps3_qpc_us() / 1000000ull / (unsigned)ab) & 1ull);
+    static volatile int s_said = -1;
+    if (s_said != on) { s_said = on; fprintf(stderr, "[task-ready] %s\n", on ? "on" : "off"); }
+    return on ? v : 0;
+}
+static uint8_t* spu_ready_take(const spu_async_job* j, uint32_t* entry, int mode)
+{
+    uint8_t* ls = NULL;
+    for (int i = 0; i < SPU_RDY && !ls; i++) {
+        int want = 2;
+        if (s_rdy[i].st != 2 || s_rdy[i].image_id != j->image_id) continue;
+        if (!__atomic_compare_exchange_n(&s_rdy[i].st, &want, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) continue;
+        if (s_rdy[i].image_id == j->image_id && s_rdy[i].image == j->image && s_rdy[i].size == (size_t)j->image_size) {
+            ls = s_rdy[i].ls; *entry = s_rdy[i].entry; s_rdy[i].ls = NULL;
+            __atomic_store_n(&s_rdy[i].st, 0, __ATOMIC_RELEASE);
+        } else __atomic_store_n(&s_rdy[i].st, 2, __ATOMIC_RELEASE);
+    }
+    const unsigned n = __atomic_add_fetch(ls ? &s_rdy_hit : &s_rdy_miss, 1u, __ATOMIC_RELAXED);
+    if (ls && mode == 2) {
+        uint32_t e2 = 0; uint8_t* f = spu_ls_new(0);
+        if (f) {
+            const int ok = spu_elf_load_to_ls(j->image, j->image_size, f, &e2) && e2 == *entry && !memcmp(f, ls, SPU_LS_SIZE + 4096);
+            __atomic_add_fetch(&s_rdy_cmp, 1u, __ATOMIC_RELAXED);
+            if (!ok && __atomic_add_fetch(&s_rdy_bad, 1u, __ATOMIC_RELAXED) <= 8) fprintf(stderr, "[task-ready] MISMATCH image %x\n", (unsigned)j->image_id);
+            spu_ls_free(f, 0);
+        }
+    }
+    if (ls && !(n & 4095u)) fprintf(stderr, "[task-ready] %u starts from prepared memory, %u without; compared %u, mismatches %u\n", n, s_rdy_miss, s_rdy_cmp, s_rdy_bad);
+    return ls;
+}
+/* 1: the memory was taken over. At most five per image: a taskset has five places. */
+static int spu_ready_put(const spu_async_job* j, uint8_t* ls)
+{
+    int have = 0, at = -1;
+    for (int i = 0; i < SPU_RDY; i++) {
+        if (s_rdy[i].st == 0) { if (at < 0) at = i; }
+        else if (s_rdy[i].image_id == j->image_id) have++;
+    }
+    int none = 0;
+    if (at < 0 || have >= 5 || !__atomic_compare_exchange_n(&s_rdy[at].st, &none, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
+    uint32_t entry = 0;
+    memset(ls, 0, SPU_LS_SIZE + 4096);
+    if (!spu_elf_load_to_ls(j->image, j->image_size, ls, &entry)) { __atomic_store_n(&s_rdy[at].st, 0, __ATOMIC_RELEASE); return 0; }
+    s_rdy[at].image_id = j->image_id; s_rdy[at].image = j->image; s_rdy[at].size = (size_t)j->image_size; s_rdy[at].entry = entry; s_rdy[at].ls = ls;
+    __atomic_store_n(&s_rdy[at].st, 2, __ATOMIC_RELEASE);
+    return 1;
+}
+
 static void spu_async_run(spu_async_job* j)
 {
     spu_taskset_mark(j->taskset_ea, j->taskid, 1);
@@ -717,8 +994,11 @@ static void spu_async_run(spu_async_job* j)
     int did_load = 0;           /* whether THIS dispatch (re)loaded the image */
     if (spu_persist_ls_enabled() && j->taskset_ea && j->image_id != 22)
         ts_slot = ts_ls_get(j->taskset_ea, j->taskid);
-    uint8_t* ls;
-    if (ts_slot) {
+    uint8_t* ls; uint32_t rdy_entry = 0;
+    const int rdy_mode = !ts_slot && j->taskset_ea && j->image_id != 22 && j->image_id != 3 ? spu_task_ready_now() : 0;
+    uint8_t* rdy = rdy_mode ? spu_ready_take(j, &rdy_entry, rdy_mode) : NULL;
+    if (rdy) ls = rdy;
+    else if (ts_slot) {
 #ifdef _WIN32
         AcquireSRWLockExclusive(&ts_slot->lock);   /* serialize this taskset */
 #else
@@ -735,13 +1015,15 @@ static void spu_async_run(spu_async_job* j)
         t_spare_ls = NULL;
         memset(ls, 0, SPU_LS_SIZE);
     } else {
-        ls = (uint8_t*)calloc(1, SPU_LS_SIZE);
+        ls = spu_ls_new(spu_ls_direct_now());
     }
     if (ls) {
-        uint32_t entry = 0;
+        uint32_t entry = rdy_entry;
+        const int direct = !ts_slot && (rdy || spu_ls_direct_now()) && !ps3_env_once("SPU_LS_DUMP");
+        { extern int spu_lr_block_turn(void); const int lb = spu_lr_block_turn(); if (g_spu_tp > 0) spu_tp_direct((rdy_mode ? 1 : 0) | (lb ? 2 : 0)); }
         /* Load the image only on a taskset's FIRST task (or every dispatch when
          * not persisting) -- reusing preserves the prior task's LS state. */
-        int loaded = (ts_slot && ts_slot->loaded)
+        int loaded = (rdy || (ts_slot && ts_slot->loaded))
                    ? 1
                    : (did_load = 1, spu_elf_load_to_ls(j->image, j->image_size, ls, &entry));
         if (ts_slot && did_load && loaded) ts_slot->loaded = 1;
@@ -913,7 +1195,8 @@ static void spu_async_run(spu_async_job* j)
                     spurs_pm_build_context(ls, j->taskset_ea, j->taskid, 0, 0);
                     if (ps3_log_verbose()) fprintf(stderr, "[taskset] built SpursTasksetContext image=%d "
                             "taskset=0x%08X task=%u\n", j->image_id,
-                            j->taskset_ea, j->taskid); fflush(stderr);
+                            j->taskset_ea, j->taskid);
+                    if (spu_task_flush_now()) fflush(stderr);
                 }
             }
             /* ---- Bink-layer probe + real-policy A/B (image 3 = binkspu) ----
@@ -1000,7 +1283,8 @@ static void spu_async_run(spu_async_job* j)
             }
             spu_serial_acquire();       /* one SPU task runs at a time (LBP_SPU_SERIAL) */
             int32_t rc = spu_run_lifted_job_abi(j->fn, ls, j->args_ea, j->image_id,
-                                                1, j->have_r3 ? j->r3 : 0, 0);
+                                                direct ? 2 : 1, j->have_r3 ? j->r3 : 0, 0);
+            if (g_spu_tp > 0) spu_tp_mark(0);
             /* YDKJ_CRI_RESUME: a real SPURS task is PERSISTENT -- on yield (num=0)
              * the kernel re-enters it when work is signaled. Our HLE runs it once,
              * so it polls the (concurrently PPU-updated) eaContext, finds no work,
@@ -1055,12 +1339,14 @@ static void spu_async_run(spu_async_job* j)
                     "(job ran to completion, did not loop)\n", j->image_id, rc);
             spu_serial_release();
             if (j->taskset_ea) spu_taskset_task_exited(j->taskset_ea, j->taskid);
+            if (g_spu_tp > 0) spu_tp_mark(1);
         }
         /* Persistent LS is retained in its taskset slot for the next task; a
          * per-dispatch LS is freed. */
         if (!ts_slot) {
-            if (!t_spare_ls && spu_ls_reuse_on()) t_spare_ls = ls;
-            else free(ls);
+            if (rdy_mode && spu_ready_put(j, ls)) { }
+            else if (!t_spare_ls && spu_ls_reuse_on()) t_spare_ls = ls;
+            else spu_ls_free(ls, spu_ls_direct_now());
         }
     }
     if (ts_slot) {
@@ -1073,7 +1359,9 @@ static void spu_async_run(spu_async_job* j)
     spu_async_job_put(j);
 }
 
-/* SPU_TASK_STATS=1: every 10 s, per task image: tasks run, mean and max delay
+/* Goes up at every change of a turn whose length is not 10 s (the drawing stage's states): reports that count per turn close then. */
+volatile unsigned g_stats_turn;
+/* SPU_TASK_STATS=1: every 10 s (or, with g_stats_turn in use, at each of its changes), per task image: tasks run, mean and max delay
  * from dispatch to the task's thread starting, and mean/max run time. Says
  * whether a PPU waiting on SPURS tasks waits for thread start-up or for work. */
 static int spu_task_stats_on(void)
@@ -1107,9 +1395,12 @@ static void spu_task_stats_add(int image_id, unsigned long long start_us, unsign
     static unsigned long long last;
     const unsigned long long now = ps3_qpc_us();
     if (!last) last = now;
-    if (now - last >= 10000000ull) {
+    static unsigned turn; const unsigned tn = g_stats_turn;
+    if (tn ? tn != turn : now / 10000000ull != last / 10000000ull) {      /* on the clock's tens, as the switches' turns of 10 s are */
         const double secs = (double)(now - last) / 1e6;
         last = now;
+        if (tn) fprintf(stderr, "[spu-task] turn %u closed, %.2f s\n", turn, secs);      /* turn n began with the n-th [stage-ab] state line */
+        turn = tn;
         for (int i = 0; i < SPU_TS_IMG && s_ts[i].n; i++) {
             const double n = (double)s_ts[i].n;
             fprintf(stderr, "[spu-task] image %d: %.0f/s, start delay mean %.0f us max %llu us, run mean %.0f us max %llu us"
@@ -1148,9 +1439,11 @@ static uint64_t spu_ft_task_start(const spu_async_job* j)
 extern uint32_t spu_ft_task_begin(void);
 extern void spu_ft_task_end(uint32_t image_id, uint64_t t0);
 static void spu_async_task_body(void* p) {
+    spu_task_count_out((spu_async_job*)p, 1);
     ps3_thread_name("spu job");
     const uint32_t ft_img = (uint32_t)((spu_async_job*)p)->image_id;   /* p is freed by spu_async_run */
     const uint64_t ft_t0 = spu_ft_task_start((spu_async_job*)p);
+    if (g_spu_tp) spu_tp_begin(ft_img);
     /* Reserve handler headroom so a stack overflow in lifted SPU code (e.g. a
      * runaway brsl recursion) can actually reach the STACKOVERFLOW reporter
      * instead of killing the process silently with 0x80000001. */
@@ -1172,6 +1465,7 @@ static void spu_async_task_body(void* p) {
         spu_task_stats_add(img, start, ps3_qpc_us() - t0, cyc1 - cyc0, c1);
     } else
         spu_async_run((spu_async_job*)p);
+    if (g_spu_tp > 0) spu_tp_end();
     spu_ft_task_end(ft_img, ft_t0);
     /* Nothing on this stack may stay in the lock-line reserver set. */
     { ULONG_PTR lo, hi; GetCurrentThreadStackLimits(&lo, &hi);
@@ -1188,11 +1482,13 @@ static void spu_async_pool_run(void* p) { spu_async_task_body(p); }
 extern uint32_t spu_ft_task_begin(void);
 extern void spu_ft_task_end(uint32_t image_id, uint64_t t0);
 static void spu_async_task_body_posix(void* p) {
+    spu_task_count_out((spu_async_job*)p, 1);
     const uint32_t ft_img = (uint32_t)((spu_async_job*)p)->image_id;
     const uint64_t ft_t0 = spu_ft_task_start((spu_async_job*)p);
     /* named once per host thread, as on Windows: the PS5 sampler (PS3_SAMPLE_THREADS
      * "spu job") and the title's placement hook see the pool threads */
     { static __thread int t_named; if (!t_named) { t_named = 1; ps3_thread_name("spu job"); } }
+    if (g_spu_tp) spu_tp_begin(ft_img);
     if (spu_task_stats_on()) {
         spu_async_job* j = (spu_async_job*)p;
         const int img = j->image_id;   /* j is freed by spu_async_run */
@@ -1209,6 +1505,7 @@ static void spu_async_task_body_posix(void* p) {
         spu_task_stats_add(img, start, ps3_qpc_us() - t0, cpu_ns > 0 ? (unsigned long long)cpu_ns : 0ull, c1);
     } else
         spu_async_run((spu_async_job*)p);
+    if (g_spu_tp > 0) spu_tp_end();
     spu_ft_task_end(ft_img, ft_t0);
 }
 static void* spu_async_thread(void* p) { spu_async_task_body_posix(p); return NULL; }
@@ -1811,7 +2108,9 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
             fprintf(stderr, "[spu_async] dispatch #%llu (image %u bytes, args 0x%08X)\n", k, image_size, args_ea);
     }
 
+    const uint64_t tp0 = g_spu_tp > 0 ? spu_tp_clock() : 0;
     uint64_t fp = spu_workload_fingerprint_cached(image, image_size);
+    if (tp0) spu_tp_started(1, tp0, 0);
     spu_lifted_entry_fn fn = NULL;
     int image_id = 0;
     for (unsigned i = 0; i < s_registry_count; i++)
@@ -1903,6 +2202,7 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
                 fprintf(stderr, "\n");
             } } }
 
+    spu_task_count_in(j);
 #ifdef _WIN32
     /* 256MB RESERVE (not commit): the Bink SPU decoder's per-macroblock brsl
      * chains are deep host call chains with fat lifted frames -- a 1MB stack
@@ -1910,16 +2210,18 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      * process death) the moment the real decode path first executed. */
     if (spu_task_pool_enabled()) {
         if (!spu_task_pool_submit(&s_spu_task_pool, &j->pool_item, spu_async_pool_run, j)) {
+            spu_task_count_out(j, 0);
             free(j);
             return 0;
         }
         const unsigned long long n = (unsigned long long)InterlockedIncrement64((LONG64*)&s_spu_task_pool_tasks);
         if (n == 1 || n % 20000 == 0) spu_task_pool_report(n);
+        if (tp0) spu_tp_started(0, tp0, (uint32_t)image_id);
         return 1;
     }
     HANDLE th = CreateThread(NULL, 256u << 20, spu_async_thread, j,
                              STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-    if (!th) { free(j); return 0; }
+    if (!th) { spu_task_count_out(j, 0); free(j); return 0; }
     CloseHandle(th);   /* detached */
 #else
     /* Same 256 MB reservation, for the same reason: pthread stacks are
@@ -1928,11 +2230,13 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      * the guard page above. */
     if (spu_task_pool_enabled()) {
         if (!spu_task_pool_submit(&s_spu_task_pool, &j->pool_item, spu_async_pool_run, j)) {
+            spu_task_count_out(j, 0);
             free(j);
             return 0;
         }
         const unsigned long long n = __atomic_add_fetch(&s_spu_task_pool_tasks, 1, __ATOMIC_RELAXED);
         if (n == 1 || n % 2000 == 0) spu_task_pool_report(n);
+        if (tp0) spu_tp_started(0, tp0, (uint32_t)image_id);
         return 1;
     }
     pthread_t th;
@@ -1947,7 +2251,7 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      * beats never dispatching at all. */
     if (prc != 0)
         prc = pthread_create(&th, NULL, spu_async_thread, j);
-    if (prc != 0) { free(j); return 0; }
+    if (prc != 0) { spu_task_count_out(j, 0); free(j); return 0; }
     pthread_detach(th);
 #endif
     return 1;
@@ -1966,27 +2270,27 @@ void spu_taskset_dump(void)
     const int n = __atomic_load_n(&s_n_tasksets, __ATOMIC_ACQUIRE);
     for (int i = 0; i < n; i++) {
         const uint32_t ts = s_tasksets[i];
-        fprintf(stderr, "[tsdump] taskset 0x%08X:", ts);
+        ps3_rep("[tsdump] taskset 0x%08X:", ts);
         for (int b = 0; b < 6; b++) {
             const uint8_t* p = vm_base + ts + 16u * (uint32_t)b;
-            fprintf(stderr, " %s %02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X", names[b],
+            ps3_rep(" %s %02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X", names[b],
                     p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15]);
         }
         for (int k = 0; k < TS_TRACK; k++)
             if (s_ts_run[k].ea == ts) {
                 const uint8_t* r = s_ts_run[k].running;
-                fprintf(stderr, " host-running %02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X",
+                ps3_rep(" host-running %02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X",
                         r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15]);
             }
-        fprintf(stderr, "\n");
+        ps3_rep("\n");
     }
     const int hw = __atomic_load_n(&s_parked_hw, __ATOMIC_RELAXED);
-    fprintf(stderr, "[tsdump] parked count %d (slots used up to %d):", __atomic_load_n(&s_parked_count, __ATOMIC_RELAXED), hw);
+    ps3_rep("[tsdump] parked count %d (slots used up to %d):", __atomic_load_n(&s_parked_count, __ATOMIC_RELAXED), hw);
     for (int i = 0; i < hw && i < SPU_PARKED_MAX; i++) {
         const uint64_t k = s_parked[i];
-        if (k) fprintf(stderr, " [ts 0x%08X task %u obj 0x%08X]", (uint32_t)(k >> 32), (unsigned)((uint32_t)k - 1u), s_parked_obj[i]);
+        if (k) ps3_rep(" [ts 0x%08X task %u obj 0x%08X]", (uint32_t)(k >> 32), (unsigned)((uint32_t)k - 1u), s_parked_obj[i]);
     }
-    fprintf(stderr, "\n[tsdump] wake latches:");
-    for (int i = 0; i < SPU_WAKE_LATCH_MAX; i++) if (s_wake_latch[i]) fprintf(stderr, " 0x%08X", s_wake_latch[i]);
-    fprintf(stderr, "\n");
+    ps3_rep("\n[tsdump] wake latches:");
+    for (int i = 0; i < SPU_WAKE_LATCH_MAX; i++) if (s_wake_latch[i]) ps3_rep(" 0x%08X", s_wake_latch[i]);
+    ps3_rep("\n");
 }

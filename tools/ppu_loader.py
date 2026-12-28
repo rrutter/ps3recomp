@@ -226,9 +226,9 @@ def main():
 
     os.makedirs(args.output, exist_ok=True)
     name = os.path.splitext(os.path.basename(args.input))[0]
-    with open(os.path.join(args.output, name + ".functions.json"), "w") as f:
+    with open(os.path.join(args.output, name + ".functions.json"), "w", encoding="utf-8") as f:
         json.dump(funcs, f, indent=1)
-    with open(os.path.join(args.output, name + ".image.json"), "w") as f:
+    with open(os.path.join(args.output, name + ".image.json"), "w", encoding="utf-8") as f:
         json.dump(image, f, indent=1)
     loader = {"entry_opd": hex(entry), "entry_code": hex(entry_code),
               "entry_toc": hex(entry_toc), "module_toc": hex(module_toc),
@@ -236,11 +236,11 @@ def main():
               "opd_size": hex(opd_size) if opd_size else None,
               "opd_count": len(opd_entries), "function_count": len(func_addrs),
               "e_type": h.e_type, "load_segments": len(image)}
-    with open(os.path.join(args.output, name + ".loader.json"), "w") as f:
+    with open(os.path.join(args.output, name + ".loader.json"), "w", encoding="utf-8") as f:
         json.dump(loader, f, indent=1)
 
     imports = parse_imports(elf)
-    with open(os.path.join(args.output, name + ".imports.json"), "w") as f:
+    with open(os.path.join(args.output, name + ".imports.json"), "w", encoding="utf-8") as f:
         json.dump(imports, f, indent=1)
     by_lib = {}
     for im in imports:

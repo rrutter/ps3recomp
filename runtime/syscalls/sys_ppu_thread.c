@@ -171,6 +171,8 @@ static void wait_first_block(const ppu_thread_info* t, uint64_t tid)
             (unsigned long long)tid, t->name, t->priority, PRIO_START_TIMEOUT_MS);
 }
 
+void (*ps3_thread_stack_hook)(unsigned tid, int start);   /* set by a port's test code (hs_trap.cpp), else NULL */
+
 /* ---------------------------------------------------------------------------
  * Host thread entry point
  * -----------------------------------------------------------------------*/
@@ -203,6 +205,7 @@ static void* ppu_host_thread_proc(void* param)
             (unsigned long long)info->ctx.thread_id,
             (unsigned long long)info->entry_addr, (unsigned long)GetCurrentThreadId());
 
+    if (ps3_thread_stack_hook) ps3_thread_stack_hook((unsigned)info->ctx.thread_id, 1);   /* test builds: how deep this thread's host stack gets */
     /* Invoke the recompiled entry point */
     if (g_ppu_thread_entry_trampoline) {
         s_exit_armed = 1;
@@ -240,6 +243,7 @@ static void* ppu_host_thread_proc(void* param)
                 (unsigned long long)info->ctx.thread_id);
     }
 
+    if (ps3_thread_stack_hook) ps3_thread_stack_hook((unsigned)info->ctx.thread_id, 0);
     ps3_tprof_thread_exit();
     /* Mark as finished */
     table_lock();
@@ -451,6 +455,7 @@ void ppu_prof_stamp(void* vctx, unsigned lr)
         t->prof_pc = lr;
 }
 
+volatile int g_padlog_notice_taken;     /* HS_PADLOG=1 (lab builds): the game took its button at the start-up notice */
 int64_t sys_ppu_thread_create(ppu_context* ctx)
 {
     uint32_t tid_out_addr = LV2_ARG_PTR(ctx, 0);
@@ -541,6 +546,19 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
     fprintf(stderr, "[SYS] sys_ppu_thread_create tid=%llu name=\"%s\" entry=0x%08llX arg=0x%llX stack=0x%X prio=%d flags=0x%llX\n",
             (unsigned long long)thread_id, t->name, (unsigned long long)entry, (unsigned long long)arg,
             stack_size, priority, (unsigned long long)flags);
+#define PADLOG_BE64(v) __builtin_bswap64(v)
+    /* HS_PADLOG=1 (lab builds): who starts the first save thread, i.e. the code that took the button at the start-up notice: the game's own back chain */
+    { static int once; const char* e = getenv("HS_PADLOG");
+      if (e && *e == '1' && !once && !strcmp(t->name, "SaveDataThread")) {
+          g_padlog_notice_taken = 1;
+          once = 1; uint64_t sp = ctx->gpr[1], lr;
+          fprintf(stderr, "[padlog] 4 the button was taken: save thread started by thread %llu, called from", (unsigned long long)ctx->thread_id);
+          for (int k = 0; k < 24 && sp > 0x10000 && sp < 0xFFFF0000ull; k++) {
+              uint64_t up; memcpy(&up, vm_to_host((uint32_t)sp), 8); up = PADLOG_BE64(up); if (up <= sp || up - sp > 0x100000) break;
+              fprintf(stderr, " %08x", (unsigned)(memcpy(&lr, vm_to_host((uint32_t)up + 0x10), 8), PADLOG_BE64(lr))); sp = up;
+          }
+          fprintf(stderr, "\n");
+      } }
     /* YDKJ: dump the worker arg-object: func_000750A8 (thread body) does
      * this=[arg+0x8], vtable=[arg+0xC], method=[vtable+0]. If this(+0x8) is null
      * the worker dispatches its job on a null object -> construction never runs. */

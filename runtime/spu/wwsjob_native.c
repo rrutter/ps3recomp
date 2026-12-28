@@ -29,6 +29,7 @@
  * 0x16C0 buffers done (the manager's prefetch of the next job; a no-op here).
  */
 #include "spu_context.h"
+#include "spu_self.h"
 #include "spu_interp.h"   /* spu_lifted_lookup */
 #include "spu_coherency.h" /* lock-line lock + reservation notify */
 #include "spu_jtrace.h"     /* WWSJOB_FACE_MEMO: one job's transfers */
@@ -334,7 +335,7 @@ static WjWorker* worker(int pm_image_id)
 }
 
 /* Parse a descriptor and stage its buffers. 0 on a command this runner does not know. */
-/* The check's tally, 12-10 (prologue + Russ's 2-2, 1-1 fight and Roach recordings): identical every time --
+/* The check's tally, 12-10 (prologue + the recorded 2-2, 1-1 fight and Roach sessions): identical every time --
  * flags 2.5 M, batchrend 600 K, clipper 550 K, army2 226 K, renderer 170 K, army 151 K, hair 17 K,
  * updateskin 7.7 K, blendshape 3.9 K jobs. The anim module (42D88E02) differed EVERY time (it writes
  * into its own image) and army3 never met itself, so neither is kept. */
@@ -348,7 +349,7 @@ static WjWorker* worker(int pm_image_id)
 static int s_mod_keep = -1;
 static volatile LONG64 s_mk_same, s_mk_diff, s_mk_skip, s_mk_bytes;
 /* WWSJOB_MODULE_KEEP_MODS=<module first words, hex, comma-separated>: in mode 1 only these are kept.
- * Without it mode 1 keeps the modules the check (mode 2, all of Russ's replays 12-10) never saw differ. */
+ * Without it mode 1 keeps the modules the check (mode 2, all replays of 12-10) never saw differ. */
 static uint32_t s_mk_allow[24]; static int s_mk_nallow = -1;
 static int wj_mod_keep_allowed(uint32_t sig)
 {
@@ -629,7 +630,7 @@ static void wj_report_lost_job(const WjWorker* w)
         if ((total & (total - 1)) == 0) fprintf(stderr, "[wwsjob] %ld jobs so far did not return to the manager\n", (long)total);
         return;
     }
-    while (_InterlockedExchange(&s_lock, 1)) { }
+    while (_InterlockedExchange(&s_lock, 1)) SwitchToThread();   /* the holder prints */
     const spu_context* ctx = w->ctx;
     fprintf(stderr, "[wwsjob] LOST JOB #%ld: module %08X did not return to the manager (pc 0x%05X, lr 0x%05X, sp 0x%05X, stop 0x%04X); "
                     "descriptor EA 0x%08X, 0x%X bytes, parameters at +0x%X\n", (long)total, spu_ls_read32(ctx, WJ_MODULE_LSA),
@@ -810,7 +811,7 @@ static void wj_snap_after(WjWorker* w)
     static long s_test = -1; static volatile LONG s_test_n;
     if (s_test < 0) { const char* e = getenv("WWSJOB_LOST_SNAP_TEST"); s_test = e ? atol(e) : 0; }
     if (s_test > 0 && w->returned && _InterlockedIncrement(&s_test_n) == s_test) {
-        while (_InterlockedExchange(&s_snap_lock, 1)) { }
+        while (_InterlockedExchange(&s_snap_lock, 1)) SwitchToThread();   /* the holder writes files */
         wj_snap_write(w, "test", 1);
         s_snap_good_sig = sig; s_snap_good_left = 2;
         _InterlockedExchange(&s_snap_lock, 0);
@@ -819,7 +820,7 @@ static void wj_snap_after(WjWorker* w)
     if (!w->returned) {
         const LONG n = _InterlockedIncrement(&s_snap_lost_n);
         if (n > 12) return;
-        while (_InterlockedExchange(&s_snap_lock, 1)) { }
+        while (_InterlockedExchange(&s_snap_lock, 1)) SwitchToThread();   /* the holder writes files */
         wj_snap_write(w, "lost", n);
         if (n == 1) { s_snap_good_sig = sig; s_snap_good_left = 6; }
         _InterlockedExchange(&s_snap_lock, 0);
@@ -827,7 +828,7 @@ static void wj_snap_after(WjWorker* w)
     } else if (s_snap_good_left > 0 && sig == s_snap_good_sig) {
         if (_InterlockedDecrement(&s_snap_good_left) < 0) return;
         const LONG n = _InterlockedIncrement(&s_snap_good_n);
-        while (_InterlockedExchange(&s_snap_lock, 1)) { }
+        while (_InterlockedExchange(&s_snap_lock, 1)) SwitchToThread();   /* the holder writes files */
         wj_snap_write(w, "good", n);
         _InterlockedExchange(&s_snap_lock, 0);
     }
@@ -868,7 +869,7 @@ static int wj_rz_module(uint32_t module)
     return 0;
 }
 
-/* WWSJOB_FACE_MEMO (exact; off by default. Russ 12-15: "let's do the facial animation repeat"): skip a
+/* WWSJOB_FACE_MEMO (exact; off by default; from 12-15, the facial animation repeat): skip a
  * job that would change nothing. The face animation job (blendshape, 423B8402) wrote only what memory
  * already held in 52% of its runs at Dawn Siege and 98% in the Fox fight (WWSJOB_PUT_CENSUS).
  *
@@ -1079,6 +1080,81 @@ static void wj_memo_dec32(uint32_t ea)
     spu_coh_notify_write(ea);
     spu_lockline_unlock();
 }
+/* HS_ARMY_ORDER=1 (lab): in how many frames does a soldiers' job (army2) START before the last battalion job (army) of that
+ * frame has ENDED? The game does not make them wait: main pushes one army job, then one a battalion, then two waits; the FIRST job
+ * appends the soldiers' jobs to the same list and checks nothing, so the right order holds only while main pushes fast enough
+ * (func_0070E53C; docs/halves_order_2026-12-24.md of branch halves-order-1). Too early = soldiers are placed by where their
+ * battalion was the frame before.
+ * Cost: one interlocked add and one clock reading a job of these two modules, no lock, nothing printed here (port main.cpp prints
+ * once a second). A battalion job counts itself done, THEN looks whether a soldiers' job has started; a soldiers' job counts itself
+ * started before it runs; both adds are full barriers, so an early start is never missed. The first army job opens a frame: no
+ * soldiers' job of that frame can run before it (it appends them), and the frame before is over (main has waited for the list), so
+ * its reset races with nothing that counts. A frame is too early when ANY battalion was still open, so not every one is visible.
+ * HS_ARMY_ORDER_TEST="every,us" (PC test): main is held so long at its next push after the first army job of every so manieth
+ * frame has begun, which provokes the wrong order: the counter must see it. */
+#define WJ_SIG_ARMY  0x42C01A02u
+#define WJ_SIG_ARMY2 0x423DC202u
+static struct { char pad0[64]; volatile LONG a2, bt, late, early; volatile LONG64 a2_t, bt_t; char pad1[64]; } s_ao;   /* the open frame */
+static struct { volatile LONG64 frames, bad, early, late, gap_min, bt_max, held; char pad[64]; } s_aot = { 0, 0, 0, 0, 0x7FFFFFFFFFFFFFFFll, 0, 0, {0} };
+static int s_ao_on = -1, s_ao_every, s_ao_us; static volatile LONG s_ao_hold;
+static LONG64 wj_ao_now(void) { LARGE_INTEGER q; QueryPerformanceCounter(&q); return q.QuadPart; }
+static int wj_ao_init(void)
+{
+    const char* e = getenv("HS_ARMY_ORDER_TEST"); if (e) sscanf(e, "%d,%d", &s_ao_every, &s_ao_us);
+    e = getenv("HS_ARMY_ORDER"); return s_ao_on = e && *e == '1';
+}
+/* 0 not the army, 1 the frame's first army job (sets 1 to 6; only it brings the 0x1010 B block), 2 a battalion's (sets 1 to 5: the
+ * module handles too), 3 a soldiers' job. Read from traced jobs. */
+static int wj_ao_kind(const WjWorker* w, uint32_t sig)
+{
+    if (sig == WJ_SIG_ARMY2) return 3;
+    if (sig != WJ_SIG_ARMY) return 0;
+    return w->set[6].ea ? 1 : 2;
+}
+static void wj_ao_start(int kind)
+{
+    if (kind == 3) { const LONG64 t = wj_ao_now(); if (_InterlockedIncrement(&s_ao.a2) == 1) s_ao.a2_t = t; return; }
+    if (kind != 1) return;
+    if (s_ao.a2) {                                   /* the frame before, if it had soldiers */
+        if (s_ao.late) { s_aot.bad++; s_aot.early += s_ao.early; s_aot.late += s_ao.late; }
+        else if (s_ao.bt) { const LONG64 g = s_ao.a2_t - s_ao.bt_t; if (g < s_aot.gap_min) s_aot.gap_min = g; }
+        if (s_ao.bt > s_aot.bt_max) s_aot.bt_max = s_ao.bt;
+        s_aot.frames++;
+    }
+    s_ao.a2 = 0; s_ao.bt = 0; s_ao.late = 0; s_ao.early = 0;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    static LONG s_n; if (s_ao_every > 0 && ++s_n % s_ao_every == 0) s_ao_hold = 1;
+}
+static void wj_ao_end(int kind)
+{
+    if (kind != 2) return;
+    const LONG64 t = wj_ao_now();
+    _InterlockedIncrement(&s_ao.bt); s_ao.bt_t = t;
+    const LONG a = s_ao.a2;
+    if (!a) return;
+    _InterlockedIncrement(&s_ao.late);
+    for (LONG o = s_ao.early; a > o; ) { const LONG k = _InterlockedCompareExchange(&s_ao.early, a, o); if (k == o) break; o = k; }
+}
+static void wj_ao_hold(void)
+{
+    if (!s_ao_hold || !_InterlockedExchange(&s_ao_hold, 0)) return;
+    LARGE_INTEGER f; QueryPerformanceFrequency(&f);
+    const LONG64 end = wj_ao_now() + f.QuadPart * s_ao_us / 1000000;
+    s_aot.held++;
+    while (wj_ao_now() < end) _mm_pause();
+}
+/* for the once-a-second line: totals since the start (frames with soldiers, too early, soldiers' jobs that were, battalion jobs that
+ * ended late, most battalions in a frame, frames held by the test) and the smallest gap in microseconds since the last call, -1 = none.
+ * (A gap written while it is read can be lost: it is only a hint how near the right frames came.) */
+int wwsjob_army_order(long long out[7])
+{
+    if (s_ao_on <= 0) return 0;
+    LARGE_INTEGER f; QueryPerformanceFrequency(&f);
+    const LONG64 g = _InterlockedExchange64(&s_aot.gap_min, 0x7FFFFFFFFFFFFFFFll);
+    out[0] = s_aot.frames; out[1] = s_aot.bad; out[2] = s_aot.early; out[3] = s_aot.late; out[4] = s_aot.bt_max; out[5] = s_aot.held;
+    out[6] = g == 0x7FFFFFFFFFFFFFFFll ? -1 : g * 1000000 / f.QuadPart;
+    return 1;
+}
 static void run_job(WjWorker* w, uint32_t spu_num, uint32_t spurs_ea, uint32_t list_ea)
 {
     spu_context* ctx = w->ctx;
@@ -1155,6 +1231,8 @@ static void run_job(WjWorker* w, uint32_t spu_num, uint32_t spurs_ea, uint32_t l
         /* WWSJOB_FACE_MEMO: skip (or check) a job whose last run's inputs and outputs are all still in place */
         const uint32_t msig = spu_ls_read32(ctx, WJ_MODULE_LSA);
         const int memo = wj_memo_mode(msig);
+        const int ao = (s_ao_on < 0 ? wj_ao_init() : s_ao_on) ? wj_ao_kind(w, msig) : 0;   /* HS_ARMY_ORDER */
+        if (ao) wj_ao_start(ao);
         WjMemo* m = NULL; uint64_t mkey = 0; int would_skip = 0;
         LARGE_INTEGER mt0 = {0};
         if (memo) QueryPerformanceCounter(&mt0);
@@ -1218,6 +1296,7 @@ static void run_job(WjWorker* w, uint32_t spu_num, uint32_t spurs_ea, uint32_t l
                 _InterlockedExchange(&m->lock, 0);
             }
         }
+        if (ao) wj_ao_end(ao);
         if (memo) { LARGE_INTEGER mt1; QueryPerformanceCounter(&mt1); wj_memo_note_time(memo > 0, mt1.QuadPart - mt0.QuadPart); }
         if (rz) wj_csr_set(csr0);
     }
@@ -1328,10 +1407,67 @@ int wwsjob_long_anim_last(long long t0, long long t1, long long out[3])
     return got;
 }
 
+/* WWSJOB_WAKE_ONE=1 (opt-in): a job the PPU pushes wakes ONE sleeping worker of its list, not every sleeper.
+ *
+ * Why (PS5, 5-1, flight 221): 0.5 ms of main's frame is the kernel's wake-up call at job pushes. A wake-up of all makes
+ * every idle worker runnable for one job; the pusher pays for each, and all but one find the list empty and sleep again.
+ * One is enough: a list is claimed strictly in order, so whatever one worker can take or cannot take holds for all of
+ * them. Every push signals again, a worker that ends a job looks at the list before it sleeps, and the end of a job
+ * still wakes all (barrier and counter waits). A signal cannot be lost: the sleeper counts itself, then compares
+ * g_wj_gen under the lock; the pusher bumps g_wj_gen, then reads the count. No sleep is longer than before (the rest
+ * of the linger). Sleepers are kept per list, so a push never wakes a worker of the other list instead of its own.
+ * A worker that already holds a job and waits for its turn (wj_bp_wait) would use up the one signal without taking the
+ * new job: it sleeps apart, and every push and every job end wakes all of those, as before.
+ * WWSJOB_WAKE_ONE_AB=<secs>: in turns, "[wake-one] on|off"; off wakes all, on the same condition variables. */
+static struct { SRWLOCK lk; CONDITION_VARIABLE cv; volatile LONG n; char pad[64]; } s_w1[3];   /* one per list; [2]: workers that hold a job and wait for its turn. All zero is their ready state */
+static int s_w1_on = -1, s_w1_ab; static volatile LONG s_w1_turn = 1; static volatile LONG64 s_w1_kick[2], s_w1_asleep[2], s_w1_t[2];
+static int wj_w1(void)
+{
+    if (s_w1_on < 0) {
+        const char* e = getenv("WWSJOB_WAKE_ONE_AB"); s_w1_ab = e && atoi(e) > 0 ? atoi(e) : 0;
+        e = getenv("WWSJOB_WAKE_ONE"); s_w1_on = (e && *e == '1') || s_w1_ab;
+    }
+    return s_w1_on;
+}
+static void wj_w1_wake(int i, int all)
+{
+    if (!__atomic_load_n(&s_w1[i].n, __ATOMIC_SEQ_CST)) return;
+    AcquireSRWLockExclusive(&s_w1[i].lk); ReleaseSRWLockExclusive(&s_w1[i].lk);   /* a sleeper between its look and its sleep is in by now */
+    if (all) WakeAllConditionVariable(&s_w1[i].cv); else WakeConditionVariable(&s_w1[i].cv);
+}
+void wwsjob_native_kick(void);
+/* a store-conditional of the PPU landed on a list's header or lane words */
+static void wj_push_kick(uint32_t ea);
+void wwsjob_native_push_kick(uint32_t ea) { wj_push_kick(ea); if (s_ao_hold) wj_ao_hold(); }   /* the hold: HS_ARMY_ORDER_TEST only */
+static void wj_push_kick(uint32_t ea)
+{
+    if (!wj_w1()) { wwsjob_native_kick(); return; }
+    const int i = g_wj_hdr[1] && ea - g_wj_hdr[1] < 16u;
+    InterlockedIncrement(&g_wj_gen);
+    if (g_wj_sleepers) WakeByAddressAll((PVOID)&g_wj_gen);              /* a helper in a published wait */
+    LARGE_INTEGER t0, t1, f; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
+    if (s_w1_ab) {
+        const LONG on = !((t0.QuadPart / f.QuadPart / s_w1_ab) & 1);
+        if (_InterlockedExchange(&s_w1_turn, on) != on) {
+            fprintf(stderr, "[wake-one] so far, pushes that found sleepers (sleepers each, us each): on %lld (%.2f, %.2f), off %lld (%.2f, %.2f)\n",
+                    (long long)s_w1_kick[1], (double)s_w1_asleep[1] / (double)(s_w1_kick[1] ? s_w1_kick[1] : 1), (double)s_w1_t[1] * 1e6 / (double)f.QuadPart / (double)(s_w1_kick[1] ? s_w1_kick[1] : 1),
+                    (long long)s_w1_kick[0], (double)s_w1_asleep[0] / (double)(s_w1_kick[0] ? s_w1_kick[0] : 1), (double)s_w1_t[0] * 1e6 / (double)f.QuadPart / (double)(s_w1_kick[0] ? s_w1_kick[0] : 1));
+            fprintf(stderr, "[wake-one] %s\n", on ? "on" : "off");
+        }
+    }
+    wj_w1_wake(2, 1);
+    const LONG n = s_w1[i].n;
+    if (!n) return;
+    const int one = s_w1_turn != 0;
+    wj_w1_wake(i, !one);
+    QueryPerformanceCounter(&t1);
+    _InterlockedIncrement64(&s_w1_kick[one]); _InterlockedExchangeAdd64(&s_w1_asleep[one], n); _InterlockedExchangeAdd64(&s_w1_t[one], t1.QuadPart - t0.QuadPart);
+}
 void spurs_kernel_poke(void);   /* cellSpurs.c */
 void wwsjob_native_kick(void)
 {
     InterlockedIncrement(&g_wj_gen);
+    if (s_w1_on > 0) { wj_w1_wake(0, 1); wj_w1_wake(1, 1); wj_w1_wake(2, 1); }
     if (g_wj_sleepers) WakeByAddressAll((PVOID)&g_wj_gen);
     /* WWSJOB_KERNEL_POKE=1: the SPURS kernel too, so workers that left the
      * job list come back now rather than at its next 1 ms pass */
@@ -1346,7 +1482,7 @@ static int wj_sleep_on(void)
     return v;
 }
 /* Idle step: 1 once the linger is over, else spin or sleep and return 0. */
-static int wj_idle(long long t0, LONG gen_seen, long long linger, long long freq)
+static int wj_idle(uint32_t list_ea, long long t0, LONG gen_seen, long long linger, long long freq)
 {
     static long long s_spin = -1;
     if (s_spin < 0) { const char* e = getenv("WWSJOB_NATIVE_SPIN_US"); s_spin = (long long)(e ? atoi(e) : 20) * freq / 1000000; }
@@ -1356,6 +1492,16 @@ static int wj_idle(long long t0, LONG gen_seen, long long linger, long long freq
     if (!wj_sleep_on() || el < s_spin) { YieldProcessor(); return 0; }
     DWORD ms = (DWORD)(((linger - el) * 1000 + freq - 1) / freq);
     if (!ms) ms = 1;
+    if (wj_w1()) {
+        const int i = !list_ea ? 2 : g_wj_hdr[1] == list_ea + 0x10;      /* 0: from wj_bp_wait */
+        if (!i && g_wj_hdr[0] != list_ea + 0x10) { YieldProcessor(); return 0; }   /* a third list: no kick, so it spins as before */
+        InterlockedIncrement(&s_w1[i].n);
+        AcquireSRWLockExclusive(&s_w1[i].lk);
+        if (__atomic_load_n(&g_wj_gen, __ATOMIC_SEQ_CST) == gen_seen) SleepConditionVariableSRW(&s_w1[i].cv, &s_w1[i].lk, ms, 0);
+        ReleaseSRWLockExclusive(&s_w1[i].lk);
+        InterlockedDecrement(&s_w1[i].n);
+        return 0;
+    }
     InterlockedIncrement(&g_wj_sleepers);
     LONG cur = gen_seen;
     WaitOnAddress((volatile VOID*)&g_wj_gen, &cur, sizeof cur, ms);
@@ -1480,7 +1626,26 @@ static int wj_helpers(void)
  * WWSJOB_HELPERS_LATER_AB=<secs>: later jobs taken and not taken in turns ("[helpers-later] on|off"); the helpers stay on.
  * A published wait carries WJ_LATER when it allows this. */
 #define WJ_LATER 0x80000000u
-#define WJ_LIMIT(want) ((uint32_t)(want) & ~WJ_LATER)
+#define WJ_EARLY 0x40000000u
+#define WJ_LIMIT(want) ((uint32_t)(want) & ~(WJ_LATER | WJ_EARLY))
+/* WWSJOB_HELPERS_EARLY=1 (off by default): a standing permission. Once the PPU has pushed a cloth job the helper THREADS may claim from that
+ * list although nobody waits yet, by the claim WWSJOB_HELPERS_LATER uses (one locked step: header, command type and permission tested, the group's
+ * lane word written, the index claimed), so a helper is one more worker for that time: every later wait, the drain and the barriers read its lane word.
+ * A real wait takes the permission's place at once (wwsjob_helpers_begin), and the drain ends it before the game can reset the list
+ * (wwsjob_helpers_early_end). WWSJOB_HELPERS_EARLY_AB=<secs>: in turns ("[helpers-early] on|off"). */
+static int s_he_n = -1, s_he_ab; static volatile LONG s_he_on = 1; static volatile LONG64 s_he_pub, s_he_claims;
+static int wj_early(void)
+{
+    if (__builtin_expect(s_he_n < 0, 0)) {
+        const char* e = getenv("WWSJOB_HELPERS_EARLY_AB"); s_he_ab = e && atoi(e) > 0 ? atoi(e) : 0;
+        e = getenv("WWSJOB_HELPERS_EARLY"); s_he_n = (e && *e == '1') || s_he_ab;
+    }
+    if (!s_he_n || !s_he_ab) return s_he_n;
+    LARGE_INTEGER f, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t);
+    const LONG on = !((t.QuadPart / f.QuadPart / s_he_ab) & 1);
+    if (_InterlockedExchange(&s_he_on, on) != on) fprintf(stderr, "[helpers-early] %s; so far %lld permissions, %lld jobs claimed under one\n", on ? "on" : "off", (long long)s_he_pub, (long long)s_he_claims);
+    return on;
+}
 static int s_hl_n = -1, s_hl_ab; static volatile LONG s_hl_on = 1;
 static volatile LONG64 s_hl_claims, s_hl_over, s_hl_type, s_hl_lane, s_hl_slot, s_hl_reset;
 static int wj_later(void)                         /* asked as a wait begins, so a wait belongs to one turn */
@@ -1496,6 +1661,28 @@ static int wj_later(void)                         /* asked as a wait begins, so 
     if (_InterlockedExchange(&s_hl_on, on) != on) { InterlockedIncrement(&g_wj_epoch); fprintf(stderr, "[helpers-later] %s\n", on ? "on" : "off"); }
     return on;
 }
+/* WWSJOB_HELPERS_EARLY_ANIM=1 (off by default; port/ext/hs_anim_late.cpp, HS_ANIM_LATE): the same standing permission for the soldiers' animation
+ * lists while main has put off its wait for them. It carries the lists' end: a helper takes plain jobs below it and nothing behind it, by the same
+ * locked claim. Main gives it when the wait is put off and again after each real wait in between (which takes its place and ends it), and ends it
+ * once the lists are waited for. WWSJOB_HELPERS_EARLY_ANIM_AB=<secs>: in turns (said by the [anim-late] line). */
+static int s_hm_n = -1, s_hm_ab;
+int wwsjob_helpers_anim_on(void)
+{
+    if (__builtin_expect(s_hm_n < 0, 0)) {
+        const char* e = getenv("WWSJOB_HELPERS_EARLY_ANIM_AB"); s_hm_ab = e && atoi(e) > 0 ? atoi(e) : 0;
+        e = getenv("WWSJOB_HELPERS_EARLY_ANIM"); s_hm_n = (e && *e == '1') || s_hm_ab;
+    }
+    if (!s_hm_n || !s_hm_ab) return s_hm_n;
+    LARGE_INTEGER f, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t);
+    return !((t.QuadPart / f.QuadPart / s_hm_ab) & 1);
+}
+/* the soldiers' jobs of the frame: who runs them (HS_ANIM_LATE's line). No list, no count. */
+static volatile uint32_t s_rg_list, s_rg_lo, s_rg_hi; static volatile LONG64 s_rg_n[3];
+void wwsjob_range_off(void) { s_rg_list = 0; }
+void wwsjob_range_open(uint32_t list_ea, uint32_t first) { s_rg_list = 0; s_rg_lo = first; s_rg_hi = ~0u; __atomic_store_n(&s_rg_list, list_ea, __ATOMIC_SEQ_CST); }
+void wwsjob_range_close(uint32_t end) { s_rg_hi = end; }
+void wwsjob_range_counts(long long out[3]) { for (int i = 0; i < 3; i++) out[i] = (long long)s_rg_n[i]; }
+static inline void wj_rg(uint32_t list_ea, uint32_t ix, int who) { if (__builtin_expect(s_rg_list == list_ea, 0) && ix >= s_rg_lo && ix < s_rg_hi) _InterlockedIncrement64(&s_rg_n[who]); }
 /* member `slot` of the group runs job `ix` of the list (~0u: none) */
 static void wj_help_lane(uint32_t list_ea, int slot, uint32_t ix)
 {
@@ -1544,6 +1731,30 @@ static void wj_later_bad(volatile LONG64* n, const char* what, int slot, uint32_
 /* WWSJOB_NATIVE_LOG=3: do animation and army jobs run slower when a job runs on the SMT sibling?
  * [job kind][a job on the sibling at neither end / one end / both ends of the job] */
 static volatile LONG64 s_smt_n[2][3], s_smt_t[2][3];
+static void wj_smt_note(uint32_t sig, int cpu, int sib0, int sib1, long long dt);
+/* HS_JOB_STEP=1 (with WWSJOB_NATIVE_LOG=3): how long jobs take while the game's main thread is in a physics step, and outside one, by turn of the
+ * sleeping lock-line wait (SPU_LR_BLOCK_AB). A job counts only when it lies whole inside or whole outside. g_ps3_hk_step: set by the port around the world step. */
+volatile int g_ps3_hk_step = 0;
+extern int spu_lr_block_state(void);
+static void wj_step_note(uint32_t sig, int st0, long long dt, long long now, long long hz)
+{
+    static const uint32_t sg[5] = { 0x423DC202u, 0x427BA002u, 0x43754202u, 0x42D88E02u, 0x43E2EA02u };
+    static const char* const nm[5] = { "army2", "renderer", "batchrend", "anim", "cloth alone" };
+    static volatile LONG64 s_n[2][2][5], s_t[2][2][5]; static volatile LONG64 s_next; static int s_on = -1;
+    if (s_on < 0) { const char* e = getenv("HS_JOB_STEP"); s_on = e && e[0] == '1'; }
+    if (!s_on) return;
+    const int st1 = g_ps3_hk_step, sl = spu_lr_block_state();
+    int k = 0; while (k < 5 && sg[k] != sig) k++;
+    if (k < 5 && st0 == st1) { _InterlockedIncrement64(&s_n[sl][st1][k]); _InterlockedExchangeAdd64(&s_t[sl][st1][k], dt); }
+    const LONG64 nx = s_next;
+    if (now < nx || _InterlockedCompareExchange64(&s_next, now + 20 * hz, nx) != nx || !nx) return;
+    for (int s = 0; s < 2; s++) for (int p = 0; p < 2; p++) {
+        char l[400]; int n = 0; l[0] = 0;
+        for (int i = 0; i < 5; i++) { const LONG64 c = _InterlockedExchange64(&s_n[s][p][i], 0), t = _InterlockedExchange64(&s_t[s][p][i], 0);
+            if (c) n += snprintf(l + n, sizeof l - (size_t)n, " %s %lld %.1f", nm[i], (long long)c, (double)t * 1e6 / (double)hz / (double)c); }
+        if (n) fprintf(stderr, "[job-step] sleep %s, %s a physics step (jobs, mean us):%s\n", s ? "on" : "off", p ? "inside" : "outside", l);
+    }
+}
 static void wj_smt_note(uint32_t sig, int cpu, int sib0, int sib1, long long dt)
 {
     const int k = sig == 0x42D88E02u ? 0 : sig == 0x423DC202u ? 1 : -1;
@@ -1688,7 +1899,7 @@ static void wj_replay(WjWorker* w, uint32_t spu_num, uint32_t spurs_ea, uint32_t
 
 /* ---- Batch runner: one worker holds up to four jobs of one module and runs them in step ----
  *
- * Why (Russ, 2026-12-10, the cloth flags: 158 jobs a frame at Dawn Siege, one flag each): a
+ * Why (2026-12-10, the cloth flags: 158 jobs a frame at Dawn Siege, one flag each): a
  * job module whose hot function wastes three of the four vector lanes can do four jobs' worth
  * of that function at once (port: hs_flags_x4.c) -- but only if four jobs stand at that
  * function at the same time on ONE thread. So a worker that claims a job of the registered
@@ -1900,7 +2111,7 @@ static void wj_batch_job_done(WjWorker* w, uint32_t lane, uint32_t list_ea, int 
     _InterlockedIncrement64(&s_bat_jobs);
 }
 
-/* WWSJOB_ANIM_STAGGER=1 -- NOT EXACT, an experiment that stays off (Russ 12-10: "try them ALL"; the
+/* WWSJOB_ANIM_STAGGER=1 -- NOT EXACT, an experiment that stays off (12-10, one of the ideas tried; the
  * fresh-eyes report's frame-staggering). Each soldier-animation job poses one list of characters (its
  * parameter is the address of the list's first record; the game spreads its animators over five lists
  * and builds two sets of lists a frame). With this on a list is posed every other time it comes round,
@@ -2030,6 +2241,116 @@ int wwsjob_native_park(spu_context* ctx) { (void)ctx; return 0; }
 #include <pthread.h>
 #endif
 static uintptr_t g_wj_lane_thr[6];
+#if defined(_MSC_VER)
+#  include <intrin.h>
+#else
+#  include <x86intrin.h>
+#endif
+/* Measures only (port/ext/hs_anim_late.cpp, "[late-parts]"): how long each runner has been in a job so far, in TSC ticks. 0 to 5 the workers by
+ * SPU number, 6 and 7 the helper threads; each is written by its own thread only, two clock readings (RDTSC, no system call) a job. */
+static struct { volatile long long t0, sum; char pad[48]; } g_wj_in[8];
+#define WJ_IN_BEGIN(i) (g_wj_in[i].t0 = (long long)__rdtsc())
+#define WJ_IN_END(i)   do { const long long wj_t0 = g_wj_in[i].t0; if (wj_t0) { g_wj_in[i].t0 = 0; g_wj_in[i].sum += (long long)__rdtsc() - wj_t0; } } while (0)
+void wwsjob_in_job(long long out[2])             /* workers, helpers: the jobs that ended and the part so far of those that run */
+{
+    out[0] = out[1] = 0;
+    const long long t = (long long)__rdtsc();
+    for (int i = 0; i < 8; i++) { const long long a = g_wj_in[i].t0, s = g_wj_in[i].sum; out[i >= 6] += s + (a && t > a ? t - a : 0); }
+}
+/* WWSJOB_TASK_FIRST=1 (default off; _AB=<s>: turns, "[task-first] on|off"): a worker takes no new job while a SPURS task that is
+ * ready has not got a processor yet.
+ *
+ * The PS3: this game gives its task sets (Havok's among them) priority 1 on every SPU and its job list 8, and its job manager asks
+ * the SPURS kernel between jobs (LS 0x2BC8) whether something more important waits; then it takes no new job and hands the SPU over.
+ * Here a task runs on a host thread of its own, and on the PS5 all threads are SCHED_FIFO of one rank, so a started task waits
+ * until a processor is given up. The worker gives its own up between two jobs: no job is interrupted, the list's order is untouched.
+ *
+ * It cannot hang: a worker that pauses holds no job; it goes on when the task has begun or after WWSJOB_TASK_FIRST_US (default
+ * 1000), whichever is first; no more workers pause than tasks wait; and a worker pauses only while another one is inside a job, so
+ * the last runner of a list never does (of two that end at one moment at least one sees the other gone: the fence in wj_tf_pause).
+ *
+ * WWSJOB_TASK_FIRST_HELPERS=1 (default off): the helper threads (WWSJOB_HELPERS) give way too, in the same turns. They run the list's jobs as
+ * the workers do, and with the workers alone paused they simply took the jobs left over, so no processor came free. All bounds count
+ * workers and helpers together. WWSJOB_TASK_FIRST_WORKERS=0 leaves the workers out (to tell the two halves apart). WWSJOB_TASK_FIRST_PLANT=1 (test): a task that never begins, so every pause ends by the limit. */
+extern volatile int g_spu_task_waiting;
+extern void (*volatile g_spu_task_started_hook)(unsigned long long waited_us);
+static int s_tf_on = -1, s_tf_ab, s_tf_workers = 1, s_tf_helpers; static volatile LONG s_tf_said = -1, s_tf_in, s_tf_sec;
+static long long s_tf_limit, s_tf_freq;
+static volatile LONG s_tf_n, s_tf_lim, s_tf_last, s_tf_st, s_tf_late, s_tf_lw, s_tf_lh; static volatile LONG64 s_tf_t, s_tf_wait, s_tf_ht; static volatile LONG s_tf_hn;
+static int wj_tf_turn(long long now)
+{
+    return !s_tf_ab ? s_tf_on : !((now / s_tf_freq / s_tf_ab) & 1);
+}
+static void wj_tf_started(unsigned long long waited_us)          /* on the task's own thread, as it begins */
+{
+    if (s_tf_in) WakeByAddressAll((PVOID)&g_spu_task_waiting);
+    InterlockedIncrement(&s_tf_st); _InterlockedExchangeAdd64(&s_tf_wait, (LONG64)waited_us);
+    if (waited_us >= 100) {                                      /* who was inside a job while it waited (as it begins) */
+        int w = 0, h = 0;
+        for (int i = 0; i < 8; i++) if (g_wj_in[i].t0) { if (i < 6) w++; else h++; }
+        InterlockedIncrement(&s_tf_late); InterlockedExchangeAdd(&s_tf_lw, w); InterlockedExchangeAdd(&s_tf_lh, h);
+    }
+}
+/* The turn's mark and the line of the second. By helper 1 (worker 0 without helpers), never by a task: a slow log would hold up the physics. */
+static void wj_tf_report(long long now)
+{
+    if (__atomic_load_n(&s_tf_on, __ATOMIC_ACQUIRE) <= 0) return;
+    const int on = wj_tf_turn(now);
+    if (s_tf_ab && _InterlockedExchange(&s_tf_said, on) != on) fprintf(stderr, "[task-first] %s\n", on ? "on" : "off");
+    const LONG sec = (LONG)(now / s_tf_freq), was = s_tf_sec;
+    if (sec == was || InterlockedCompareExchange(&s_tf_sec, sec, was) != was || !was) return;
+    const LONG st = InterlockedExchange(&s_tf_st, 0), late = InterlockedExchange(&s_tf_late, 0), n = InterlockedExchange(&s_tf_n, 0);
+    const LONG lw = InterlockedExchange(&s_tf_lw, 0), lh = InterlockedExchange(&s_tf_lh, 0);
+    const double wt = (double)_InterlockedExchange64(&s_tf_wait, 0), t = (double)_InterlockedExchange64(&s_tf_t, 0) * 1e3 / (double)s_tf_freq;
+    fprintf(stderr, "[task-first] %d s, %s: %d tasks began after %.0f us; %d waited 100 us or more, then %.2f workers and %.2f helpers in a job; "
+            "pauses %d, %.2f ms in all, ended by the limit %d; not paused as the last runner %d; of the pauses by helpers %d, %.2f ms\n", (int)(sec - was), on ? "on" : "off", (int)st, st ? wt / st : 0.0,
+            (int)late, late ? (double)lw / late : 0.0, late ? (double)lh / late : 0.0, (int)n, t, (int)InterlockedExchange(&s_tf_lim, 0), (int)InterlockedExchange(&s_tf_last, 0),
+            (int)InterlockedExchange(&s_tf_hn, 0), (double)_InterlockedExchange64(&s_tf_ht, 0) * 1e3 / (double)s_tf_freq);
+}
+static void wj_tf_init(void)
+{
+    const char* e = getenv("WWSJOB_TASK_FIRST_AB"); s_tf_ab = e && atoi(e) > 0 ? atoi(e) : 0;
+    LARGE_INTEGER f; QueryPerformanceFrequency(&f); s_tf_freq = f.QuadPart;
+    e = getenv("WWSJOB_TASK_FIRST_US"); s_tf_limit = (long long)(e && atoi(e) > 0 ? atoi(e) : 1000) * f.QuadPart / 1000000;
+    e = getenv("WWSJOB_TASK_FIRST"); const int on = (e && *e == '1') || s_tf_ab;
+    e = getenv("WWSJOB_TASK_FIRST_HELPERS"); s_tf_helpers = on && e && *e == '1';
+    e = getenv("WWSJOB_TASK_FIRST_WORKERS"); s_tf_workers = !(e && *e == '0');
+    if (on) {
+        g_spu_task_started_hook = wj_tf_started;
+        const char* p = getenv("WWSJOB_TASK_FIRST_PLANT"); const int plant = p && *p == '1';
+        if (plant) __atomic_add_fetch(&g_spu_task_waiting, 1, __ATOMIC_SEQ_CST);
+        fprintf(stderr, "[task-first] %s between jobs while a ready SPURS task has no processor%s, at most %d us%s\n", !s_tf_helpers ? "a worker pauses" : s_tf_workers ? "a worker or helper pauses" : "a helper pauses", s_tf_ab ? " (in turns)" : "",
+                (int)(s_tf_limit * 1000000 / f.QuadPart), plant ? "; TEST: one task that never begins" : "");
+    }
+    __atomic_store_n(&s_tf_on, on, __ATOMIC_RELEASE);
+}
+/* Between two jobs. The ticks spent paused. me: a worker's SPU number, or 6, 7 = helper 1, 2 (as in g_wj_in). */
+static long long wj_tf_pause(unsigned me)
+{
+    if (g_spu_task_waiting <= 0) return 0;
+    LARGE_INTEGER a, b; QueryPerformanceCounter(&a);
+    if (!wj_tf_turn(a.QuadPart)) return 0;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);                     /* its own job's end (WJ_IN_END) before the look at the others */
+    int other = 0;
+    for (unsigned i = 0; i < (s_tf_helpers ? 8u : 6u); i++) if (i != me && g_wj_in[i].t0) other = 1;
+    if (!other) { InterlockedIncrement(&s_tf_last); return 0; }
+    const LONG k = InterlockedIncrement(&s_tf_in);               /* the k-th to pause: for the k-th waiting task */
+    b = a;
+    int cur = g_spu_task_waiting, n = 0;
+    while (cur >= k) {
+        if (b.QuadPart - a.QuadPart >= s_tf_limit) { InterlockedIncrement(&s_tf_lim); break; }
+        n = 1;
+        WaitOnAddress((volatile VOID*)&g_spu_task_waiting, &cur, sizeof cur, 1);
+        QueryPerformanceCounter(&b);
+        cur = g_spu_task_waiting;
+    }
+    InterlockedDecrement(&s_tf_in);
+    if (n) { InterlockedIncrement(&s_tf_n); _InterlockedExchangeAdd64(&s_tf_t, b.QuadPart - a.QuadPart);
+             if (me >= 6) { InterlockedIncrement(&s_tf_hn); _InterlockedExchangeAdd64(&s_tf_ht, b.QuadPart - a.QuadPart); } }
+    return b.QuadPart - a.QuadPart;
+}
+static volatile LONG64 s_help_ticks;
+long long wwsjob_main_job_ticks(void) { return (long long)s_help_ticks; }      /* jobs run by a waiting thread so far: QueryPerformanceCounter ticks */
 uintptr_t wwsjob_native_lane_thread(unsigned spu_num)
 {
     return spu_num < 6 ? __atomic_load_n(&g_wj_lane_thr[spu_num], __ATOMIC_RELAXED) : 0;
@@ -2058,13 +2379,20 @@ int wwsjob_native_run(uint32_t list_ea, uint32_t spu_num, uint32_t spurs_ea, int
         const char* e = getenv("WWSJOB_NATIVE_LINGER_US");
         s_linger_ticks = (long long)(e ? atoi(e) : 2000) * f.QuadPart / 1000000;
     }
+    if (__atomic_load_n(&s_tf_on, __ATOMIC_ACQUIRE) < 0) wj_tf_init();
     QueryPerformanceCounter(&t0);
     if (g_wj_hdr[0] != list_ea + 0x10 && g_wj_hdr[1] != list_ea + 0x10) {
         if (!g_wj_hdr[0]) g_wj_hdr[0] = list_ea + 0x10;
         else g_wj_hdr[1] = list_ea + 0x10;   /* a third list: it spins (no kick) */
     }
+    g_wj_in[spu_num].t0 = 0;
     for (int spins = 0; spins < 2000; ) {
         WJ_PROF(w, 0);
+        WJ_IN_END(spu_num);
+        if (s_tf_on > 0) {
+            if (s_tf_workers) t0.QuadPart += wj_tf_pause(spu_num);
+            if (!spu_num && !wj_helpers()) { LARGE_INTEGER q; QueryPerformanceCounter(&q); wj_tf_report(q.QuadPart); }
+        }      /* WWSJOB_TASK_FIRST; the linger does not run meanwhile */
         const LONG gen_seen = g_wj_gen;      /* before the list: see wj_idle */
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         const uint32_t hdr_be = *(volatile uint32_t*)(vm_base + list_ea + 0x10);
@@ -2079,7 +2407,7 @@ int wwsjob_native_run(uint32_t list_ea, uint32_t spu_num, uint32_t spurs_ea, int
         const uint32_t type = slot_type(sv);
         (void)spins;
         if (type == 0) {
-            if (wj_idle(t0.QuadPart, gen_seen, s_linger_ticks, f.QuadPart)) break;
+            if (wj_idle(list_ea, t0.QuadPart, gen_seen, s_linger_ticks, f.QuadPart)) break;
             continue;
         }
         const uint32_t new_be = bswap32((pushed << 16) | (next + 1));
@@ -2087,7 +2415,7 @@ int wwsjob_native_run(uint32_t list_ea, uint32_t spu_num, uint32_t spurs_ea, int
             int busy = 0;
             for (int l = 0; l < 6; l++) { const uint16_t v = be16(list_ea + 0x14 + 2 * l); if (v != 0xFFFF && v < next) busy = 1; }
             if (busy) {
-                if (wj_idle(t0.QuadPart, gen_seen, s_linger_ticks, f.QuadPart)) break;
+                if (wj_idle(list_ea, t0.QuadPart, gen_seen, s_linger_ticks, f.QuadPart)) break;
                 continue;
             }
             if (cas_next_slot(list_ea, hdr_be, new_be, next, sv, 1) && wj_ws()) wj_ws_claim(list_ea, next, (int)spu_num, 1, wj_ws_now());
@@ -2103,7 +2431,7 @@ int wwsjob_native_run(uint32_t list_ea, uint32_t spu_num, uint32_t spurs_ea, int
                     for (uint32_t k = next; k < next + 10 && k < pushed + 2; k++)
                         fprintf(stderr, " [%u]%08X:%08X", k, be32(list_ea + 0x20 + 8 * k), be32(list_ea + 0x24 + 8 * k));
                     fprintf(stderr, "\n"); } }
-                if (wj_idle(t0.QuadPart, gen_seen, s_linger_ticks, f.QuadPart)) break;
+                if (wj_idle(list_ea, t0.QuadPart, gen_seen, s_linger_ticks, f.QuadPart)) break;
                 continue;
             }
             if (cas_next_slot(list_ea, hdr_be, new_be, next, sv, 1) && wj_ws()) wj_ws_claim(list_ea, next, (int)spu_num, 1, wj_ws_now());
@@ -2122,6 +2450,8 @@ int wwsjob_native_run(uint32_t list_ea, uint32_t spu_num, uint32_t spurs_ea, int
         const uint32_t desc_ea = be32(slot + 4), desc_bytes = be16(slot);
         uint32_t run_seen = 0;
         wj_bc_set(list_ea, next, 1);
+        wj_rg(list_ea, next, 0);
+        WJ_IN_BEGIN(spu_num);
         if (wj_bp_any()) wj_bp_wait(list_ea, next, desc_ea, desc_bytes);
 #if WJ_CO
         if (g_wj_batch_fn && g_wj_batch_ea && wj_desc_module_ea(desc_ea, desc_bytes) == g_wj_batch_ea && wj_co_thread_init()) {
@@ -2207,7 +2537,7 @@ int wwsjob_native_run(uint32_t list_ea, uint32_t spu_num, uint32_t spurs_ea, int
              * PPU waits on (swarm q_spu_jobs.md / q_diag_sweep.md). */
             const int prof3 = wj_verbose() >= 3;
             unsigned long long c_ib = 0, c_lk = 0, c_dma = 0, c_dc = 0, c_lj = 0;
-            LARGE_INTEGER js0 = {0}, js1 = {0};
+            LARGE_INTEGER js0 = {0}, js1 = {0}; int hkst0 = 0;
             ULONG64 cyc0 = 0, cyc1 = 0;
             FILETIME kt0 = {0}, ut0 = {0}, kt1 = {0}, ut1 = {0}, dummy;
             int jc0 = -1, jc1 = -1, jsib0 = 0, jsib1 = 0;
@@ -2217,7 +2547,7 @@ int wwsjob_native_run(uint32_t list_ea, uint32_t spu_num, uint32_t spurs_ea, int
                 c_ib = g_spu_cnt_ib; c_lk = g_spu_cnt_lk; c_dma = g_spu_cnt_dma; c_dc = g_spu_cnt_dc; c_lj = g_spu_cnt_lj;
                 GetThreadTimes(GetCurrentThread(), &dummy, &dummy, &kt0, &ut0);
                 QueryThreadCycleTime(GetCurrentThread(), &cyc0);
-                QueryPerformanceCounter(&js0);
+                QueryPerformanceCounter(&js0); hkst0 = g_ps3_hk_step;
                 if (wj_ws()) wj_ws_body(list_ea, next, 0, js0.QuadPart, 0);
             }
             WJ_PROF(w, spu_ls_read32(w->ctx, WJ_MODULE_LSA));
@@ -2289,6 +2619,7 @@ int wwsjob_native_run(uint32_t list_ea, uint32_t spu_num, uint32_t spurs_ea, int
                     if (jc1 != jc0) _InterlockedIncrement64(&s_jmoved);
                 }
                 wj_smt_note(sig, jc0, jsib0, jsib1, dt);
+                wj_step_note(sig, hkst0, dt, js1.QuadPart, f.QuadPart);
                 _InterlockedExchangeAdd64(&s_stage3, js0.QuadPart - t_stage0);
                 if (!s_last3) s_last3 = js1.QuadPart;
                 static volatile LONG s_ep3;
@@ -2403,7 +2734,7 @@ int wwsjob_native_run(uint32_t list_ea, uint32_t spu_num, uint32_t spurs_ea, int
  * WWSJOB_HELP_BATCH_AB=<secs>: on and off in turns ("[help-batch] on|off"; off = the helper as
  * before). "[help-batch] 10 s: ..." counts what went through it. */
 static volatile LONG s_help_busy;
-static volatile LONG64 s_help_jobs, s_help_ticks, s_help_lost;
+static volatile LONG64 s_help_jobs, s_help_lost;
 #if WJ_CO
 static int s_hb_mode = -1;                        /* 0 off, 1 on, 2 on/off turns */
 static long long s_hb_ab_ticks;                   /* a turn's length in counter ticks */
@@ -2455,13 +2786,15 @@ static int wj_help(uint32_t list_ea, uint32_t limit, int slot_no, LONG64 want)
     const uint32_t hdr = bswap32(hdr_be);
     const uint32_t pushed = hdr >> 16, next = hdr & 0xFFFF;
     const int later = slot_no && ((uint32_t)want & WJ_LATER);
-    if (next >= limit && !later) return -1;
+    const int upto = later && ((uint32_t)want & WJ_EARLY) && WJ_LIMIT(want);      /* a standing permission with an end (WWSJOB_HELPERS_EARLY_ANIM) */
+    if (next >= limit && (!later || upto)) return -1;
     const uint32_t slot = list_ea + 0x20 + 8 * next;
     const uint64_t sv = slot_word(slot);
     if (slot_type(sv) != 1) return 0;
     if (wj_bp_any() && wj_bp_blocked(list_ea, next) && !wj_bp_free(be32(slot + 4), be16(slot))) return 0;   /* it would have to wait: a worker's */
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (slot_no && __atomic_load_n(&s_h_want, __ATOMIC_SEQ_CST) != want) return -1;
+    if (later && ((uint32_t)want & WJ_EARLY) && !upto) limit = 0xFFFFFFFFu;       /* a batch goes on as a worker's does */
     if (!slot_no && _InterlockedCompareExchange(&s_help_busy, 1, 0) != 0) return 0;
     WjWorker* w = worker(g_wj_help_image);
     if (!w) { if (!slot_no) s_help_busy = 0; return 0; }
@@ -2469,6 +2802,7 @@ static int wj_help(uint32_t list_ea, uint32_t limit, int slot_no, LONG64 want)
     if (later) {
         if (!wj_help_claim_later(list_ea, slot_no, hdr_be, bswap32((pushed << 16) | (next + 1)), next, want)) { _InterlockedIncrement64(&s_hs[slot_no].lost); return 0; }
         _InterlockedIncrement64(&s_hl_claims);
+        if (((uint32_t)want & WJ_EARLY) && !upto) _InterlockedIncrement64(&s_he_claims);
         if (next >= limit) { _InterlockedIncrement64(&s_hl_over); _InterlockedIncrement64(&s_hs[slot_no].over); }
         if (s_h_check && be16(slot + 2) != 1) wj_later_bad(&s_hl_type, "claimed a command that is not a job", slot_no, next, list_ea);
     } else
@@ -2482,6 +2816,8 @@ static int wj_help(uint32_t list_ea, uint32_t limit, int slot_no, LONG64 want)
         return 0;
     }
     wj_bc_set(list_ea, next, 1);
+    wj_rg(list_ea, next, slot_no ? 2 : 1);
+    if (slot_no == 1 || slot_no == 2) WJ_IN_BEGIN(5 + slot_no);
     if (s_h_check) {
         s_h_claimed[slot_no] = 1;
         if (slot_no) {
@@ -2549,6 +2885,7 @@ static int wj_help(uint32_t list_ea, uint32_t limit, int slot_no, LONG64 want)
         if (ty != 1 || de != desc_ea) wj_later_bad(&s_hl_slot, "its slot changed while it ran", slot_no, next, list_ea);
         if (nx <= next) wj_later_bad(&s_hl_reset, "the list was reset while it ran", slot_no, next, list_ea);
     }
+    if (slot_no == 1 || slot_no == 2) WJ_IN_END(5 + slot_no);
     s_h_claimed[slot_no] = 0;                    /* all its work is done and counted; the lane word says so next */
     wj_help_lane(list_ea, slot_no, ~0u);
     wwsjob_native_kick();                        /* barrier / counter waiters */
@@ -2655,6 +2992,8 @@ static DWORD WINAPI wj_helper_thread(LPVOID p)
     long long idle0 = 0;                         /* when this helper last had something to do */
     LONG64 ws_pub = 0; int ws_got = 1;           /* WWSJOB_WAITSPLIT: the published wait it looked at last, and whether it got a job in it */
     for (;;) {
+        /* WWSJOB_TASK_FIRST_HELPERS: only while there is a wait it could take a job for; it holds none here, and the wait is read afterwards */
+        if (__atomic_load_n(&s_tf_on, __ATOMIC_ACQUIRE) > 0 && s_tf_helpers && me <= 2 && g_spu_task_waiting > 0 && __atomic_load_n(&s_h_want, __ATOMIC_RELAXED)) wj_tf_pause(5u + (unsigned)me);
         /* read in this order: a wait published after `seq` was read changes it, so the sleep below returns */
         const LONG seq = __atomic_load_n(&s_h_seq, __ATOMIC_SEQ_CST);
         const LONG gen = __atomic_load_n(&g_wj_gen, __ATOMIC_SEQ_CST);
@@ -2668,16 +3007,17 @@ static DWORD WINAPI wj_helper_thread(LPVOID p)
             if (be16((uint32_t)((uint64_t)want >> 32) + 0x12) >= WJ_LIMIT(want)) _InterlockedIncrement64(&s_ws_h[me].none0);
         }
         const int r = want ? wj_help((uint32_t)((uint64_t)want >> 32), WJ_LIMIT(want), me, want) : -1;
-        if (r == 1) { ws_got = 1; idle0 = 0; if (me == 1) { QueryPerformanceCounter(&t); wj_help_report(t.QuadPart, f.QuadPart); } continue; }
+        if (r == 1) { ws_got = 1; idle0 = 0; if (me == 1) { QueryPerformanceCounter(&t); wj_help_report(t.QuadPart, f.QuadPart); wj_tf_report(t.QuadPart); } continue; }
         QueryPerformanceCounter(&t);
-        if (me == 1) wj_help_report(t.QuadPart, f.QuadPart);
+        if (me == 1) { wj_help_report(t.QuadPart, f.QuadPart); wj_tf_report(t.QuadPart); }
         if (!idle0) idle0 = t.QuadPart;
         if (t.QuadPart - idle0 < spin) {         /* look again soon: about 1 us, less when a wait is published */
             for (int k = 0; k < 32 && __atomic_load_n(&s_h_seq, __ATOMIC_RELAXED) == seq; k++) YieldProcessor();
             if (r < 0 && s_h_seq != seq) idle0 = 0;
             continue;
         }
-        if (r < 0) {                             /* no wait, or nothing left that it is for: until the next one */
+        if (r < 0 || ((uint32_t)want & WJ_EARLY)) { /* (a standing permission with no job at the head: until the next one, not a wake-up call at every push) */
+                                                 /* no wait, or nothing left that it is for: until the next one */
             InterlockedIncrement(&s_h_asleep);
             LONG cur = seq;
             WaitOnAddress((volatile VOID*)&s_h_seq, &cur, sizeof cur, 1000);
@@ -2723,11 +3063,47 @@ int wwsjob_helpers_begin(uint32_t list_ea, uint32_t limit)
         fprintf(stderr, "[helpers] %d helper thread(s) started (WWSJOB_HELPERS=%d%s); they run jobs only while a thread waits for them\n",
                 ok, n, s_h_ab ? ", in turns" : "");
     }
-    if (_InterlockedCompareExchange64(&s_h_want, (LONG64)(((uint64_t)list_ea << 32) | limit), 0) != 0) return 0;
+    LONG64 cur = __atomic_load_n(&s_h_want, __ATOMIC_SEQ_CST);
+    if (cur && !((uint32_t)cur & WJ_EARLY)) return 0;                /* another thread's wait */
+    if (_InterlockedCompareExchange64(&s_h_want, (LONG64)(((uint64_t)list_ea << 32) | limit), cur) != cur) return 0;
     if (wj_ws()) { s_ws_pub_t = wj_ws_now(); _InterlockedIncrement64(&s_ws_pub); }
     __atomic_add_fetch(&s_h_seq, 1, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&s_h_asleep, __ATOMIC_SEQ_CST)) WakeByAddressAll((PVOID)&s_h_seq);
     return 1;
+}
+/* the PPU has just pushed a job helpers may start on (WWSJOB_HELPERS_EARLY, above); called on the pushing thread */
+void wwsjob_helpers_early(uint32_t list_ea)
+{
+    if (!wj_early() || !wj_helpers() || !s_h_turn_on || !vm_base || !list_ea || g_wj_help_image < 0) return;
+    if (g_wj_hdr[0] != list_ea + 0x10 && g_wj_hdr[1] != list_ea + 0x10) return;
+    const LONG64 mine = (LONG64)(((uint64_t)list_ea << 32) | WJ_LATER | WJ_EARLY);
+    const LONG64 cur = __atomic_load_n(&s_h_want, __ATOMIC_SEQ_CST);
+    if (cur != mine) {
+        if (cur || _InterlockedCompareExchange64(&s_h_want, mine, 0) != 0) return;       /* somebody waits: the helpers have work */
+        _InterlockedIncrement64(&s_he_pub);
+    } else if (!__atomic_load_n(&s_h_asleep, __ATOMIC_SEQ_CST)) return;   /* standing, and all of them look already */
+    __atomic_add_fetch(&s_h_seq, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&s_h_asleep, __ATOMIC_SEQ_CST)) WakeByAddressAll((PVOID)&s_h_seq);
+}
+/* main has put off its wait for the soldiers' jobs, which end below `limit` (WWSJOB_HELPERS_EARLY_ANIM). 1 = the permission stands. */
+int wwsjob_helpers_early_anim(uint32_t list_ea, uint32_t limit)
+{
+    if (!wwsjob_helpers_anim_on() || !wj_helpers() || !s_h_turn_on || !vm_base || !list_ea || g_wj_help_image < 0) return 0;
+    if (g_wj_hdr[0] != list_ea + 0x10 && g_wj_hdr[1] != list_ea + 0x10) return 0;
+    if (!limit || limit > 0xFFFFu || be16(list_ea + 0x12) >= limit) return 0;           /* every one is taken already */
+    const LONG64 mine = (LONG64)(((uint64_t)list_ea << 32) | WJ_LATER | WJ_EARLY | limit);
+    LONG64 cur = __atomic_load_n(&s_h_want, __ATOMIC_SEQ_CST);
+    if (cur && !((uint32_t)cur & WJ_EARLY)) return 0;                /* another thread's wait */
+    if (cur != mine && _InterlockedCompareExchange64(&s_h_want, mine, cur) != cur) return 0;
+    __atomic_add_fetch(&s_h_seq, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&s_h_asleep, __ATOMIC_SEQ_CST)) WakeByAddressAll((PVOID)&s_h_seq);
+    return 1;
+}
+int wwsjob_helpers_early_state(void) { return s_he_n > 0 && s_he_on; }      /* for reports */
+void wwsjob_helpers_early_end(void)
+{
+    const LONG64 cur = __atomic_load_n(&s_h_want, __ATOMIC_SEQ_CST);
+    if (cur && ((uint32_t)cur & WJ_EARLY)) _InterlockedCompareExchange64(&s_h_want, 0, cur);
 }
 void wwsjob_helpers_end(void) { __atomic_store_n(&s_h_want, 0, __ATOMIC_SEQ_CST); }
 /* the publisher's wait now reaches further (more jobs were pushed): changed in place, never unpublished */

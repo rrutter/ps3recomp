@@ -115,7 +115,7 @@ static void wj_bp_wait(uint32_t list_ea, uint32_t ix, uint32_t desc_ea, uint32_t
     for (;;) {
         const LONG gen = g_wj_gen;                             /* before the look: see wj_idle */
         if (!wj_bp_blocked(list_ea, ix)) break;
-        if (wj_idle(t0.QuadPart, gen, f.QuadPart, f.QuadPart)) YieldProcessor();
+        if (wj_idle(0, t0.QuadPart, gen, f.QuadPart, f.QuadPart)) YieldProcessor();
     }
     QueryPerformanceCounter(&t);
     _InterlockedIncrement64(&s_bp_waits); _InterlockedExchangeAdd64(&s_bp_ticks, t.QuadPart - t0.QuadPart);

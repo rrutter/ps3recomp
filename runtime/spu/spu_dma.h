@@ -65,6 +65,10 @@ static inline int mfc_ea_range_committed(uint64_t ea, uint32_t size)
           MEMORY_BASIC_INFORMATION mbi;
           uint8_t* p = vm_base + ((uintptr_t)pg[i] << 16);
           if (VirtualQuery(p, &mbi, sizeof mbi) == 0) return 0;
+#if !defined(__PROSPERO__)
+          { extern int ps3_gpu_range_as_ps5(const void*); extern void ps3_gpu_range_note(const void*, size_t, int, const char*);
+            if (ps3_gpu_range_as_ps5(p)) { mbi.State = 0; ps3_gpu_range_note(p, 0x10000, 3, "SPU transfer's first touch, as on the PS5"); } }
+#endif
           if (mbi.State != MEM_COMMIT) {
               if (!VirtualAlloc(p, 0x10000, MEM_COMMIT, PAGE_READWRITE)) return 0;
           } else if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) {
@@ -361,6 +365,8 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
               { static int s_ti = -2;
                 if (s_ti == -2) s_ti = spu_trap_image();
                 if (s_ti >= 0 && spu->image_id == s_ti) spu_trap_fire(spu, lsa, ea, size, cmd); }
+              { extern void (*ps3_mfc_reject_hook)(const void*, int, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);   /* spu_trap.c; test builds only */
+                if (ps3_mfc_reject_hook) ps3_mfc_reject_hook(spu, spu->image_id, (uint32_t)spu->pc & SPU_LS_MASK, cmd, lsa, (uint32_t)ea, size); }
               static int _n = 0;
               if (PS3_LOG_FIRST(_n, 8))
                   fprintf(stderr, "[mfc] REJECTED malformed transfer: img=%d pc=0x%05X"
@@ -553,6 +559,9 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
         return -1;
     }
 
+#if !defined(__PROSPERO__)
+    if ((uint32_t)ea - 0xC0000000u < 0x0FA00000u) { extern void ps3_gpu_range_dma(uint32_t, uint32_t, int); ps3_gpu_range_dma((uint32_t)ea, size, mfc_is_put(cmd) != 0); }
+#endif
     uint8_t* ls_ptr = &spu->ls[lsa];
     uint8_t* ea_ptr = vm_base + (uint32_t)ea; /* PS3 uses 32-bit effective addresses for SPU DMA */
 
@@ -758,6 +767,8 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
               }
           } }
     } else if (mfc_is_put(cmd)) {
+        { extern void (*ps3_mfc_put_hook)(const void*, int, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const void*);   /* spu_trap.c; test builds only */
+          if (ps3_mfc_put_hook) ps3_mfc_put_hook(spu, spu->image_id, (uint32_t)spu->pc & SPU_LS_MASK, cmd, lsa, (uint32_t)ea, size, ls_ptr); }
         /* PUT: local store -> main memory.
          *
          * A plain PUT is a store by another processor as far as every SPU

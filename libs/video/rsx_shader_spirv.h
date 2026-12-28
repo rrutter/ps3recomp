@@ -37,6 +37,9 @@
 extern "C" {
 #endif
 
+/* only rsx_geo_probe.c asks for it: plain [[vk::binding]] numbers, `[numthreads]` on main */
+#define RSX_SHADER_STAGE_COMPUTE   2
+
 #define RSX_SPIRV_VPCONST_BINDING  0u
 #define RSX_SPIRV_PSCONST_BINDING  1u
 #define RSX_SPIRV_TEXTURE_BINDING  16u
