@@ -308,10 +308,28 @@ typedef struct vk_state {
 static vk_state s_vk;
 
 #define VK_LOG(...)  fprintf(stderr, "[RSX vulkan] " __VA_ARGS__)
+#if !defined(PS3RECOMP_VK_STATIC_ICD)
+/* What stopped the graphics start, in words for the player: the first reason stays (rsx_vulkan_backend_why). Only the
+ * start sets it: s_vk_started closes it. PS3RECOMP_VK_FAIL=loader|card|device|swapchain|bc is for tests. */
+static char s_vk_why[256];
+static int  s_vk_started;
+#define VK_WHY(...) do { if (!s_vk_started && !s_vk_why[0]) snprintf(s_vk_why, sizeof s_vk_why, __VA_ARGS__); } while (0)
+static int vk_fail_test(const char* what)
+{
+    const char* e = getenv("PS3RECOMP_VK_FAIL");
+    if (!e || strcmp(e, what)) return 0;
+    VK_LOG("test: the start fails at '%s'\n", what);
+    return 1;
+}
+#else
+#define VK_WHY(...) ((void)0)
+#define vk_fail_test(what) 0
+#endif
 #define VK_CHECK(call, what)                                               \
     do { VkResult r_ = (call);                                             \
          if (r_ != VK_SUCCESS) {                                           \
              VK_LOG("%s failed (VkResult %d)\n", (what), (int)r_);         \
+             VK_WHY("the graphics driver refused a step of the start (%s, code %d)", (what), (int)r_); \
              return -1; } } while (0)
 
 /* ---------------------------------------------------------------------------
@@ -320,8 +338,9 @@ static vk_state s_vk;
 #ifdef _WIN32
 static int vk_load_library(void)
 {
-    s_vk.lib = (void*)LoadLibraryA("vulkan-1.dll");
+    s_vk.lib = vk_fail_test("loader") ? NULL : (void*)LoadLibraryA("vulkan-1.dll");
     if (!s_vk.lib) {
+        VK_WHY("Vulkan was not found on this PC (vulkan-1.dll). It comes with the graphics driver");
         VK_LOG("no Vulkan loader found (LoadLibrary vulkan-1.dll: error %lu)\n", GetLastError());
         return -1;
     }
@@ -351,10 +370,12 @@ static int vk_load_library(void)
 static int vk_load_library(void)
 {
     static const char* names[] = { "libvulkan.so.1", "libvulkan.so" };
-    for (size_t i = 0; i < sizeof names / sizeof names[0] && !s_vk.lib; i++)
+    for (size_t i = 0; i < sizeof names / sizeof names[0] && !s_vk.lib && !vk_fail_test("loader"); i++)
         s_vk.lib = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
     if (!s_vk.lib) {
-        VK_LOG("no Vulkan loader found (dlopen libvulkan.so.1: %s)\n", dlerror());
+        const char* de = dlerror();
+        VK_LOG("no Vulkan loader found (dlopen libvulkan.so.1: %s)\n", de ? de : "-");
+        VK_WHY("Vulkan was not found (libvulkan.so.1). Install the Vulkan loader and the Vulkan driver of your graphics card");
         return -1;
     }
     pvkGetInstanceProcAddr =
@@ -450,7 +471,7 @@ static int vk_pick_device(void)
 {
     u32 n = 0;
     VK_CHECK(pvkEnumeratePhysicalDevices(s_vk.instance, &n, NULL), "vkEnumeratePhysicalDevices");
-    if (n == 0) { VK_LOG("no Vulkan physical devices\n"); return -1; }
+    if (n == 0 || vk_fail_test("card")) { VK_LOG("no Vulkan physical devices\n"); VK_WHY("no graphics card that Vulkan can use was found"); return -1; }
     if (n > 16) n = 16;
     VkPhysicalDevice devs[16];
     VK_CHECK(pvkEnumeratePhysicalDevices(s_vk.instance, &n, devs), "vkEnumeratePhysicalDevices");
@@ -480,6 +501,7 @@ static int vk_pick_device(void)
     if (best < 0) {
         if (forced) VK_LOG("PS3RECOMP_VK_DEVICE=%s is not a usable device\n", forced);
         else        VK_LOG("no device with a graphics queue\n");
+        VK_WHY(s_vk.windowed ? "no graphics card here can show its picture in a window through Vulkan" : "no graphics card here can draw through Vulkan");
         return -1;
     }
     s_vk.phys = devs[best];
@@ -2244,7 +2266,7 @@ static int vk_meme_on(void)
 
 static void vk_window_drop(const char* why)
 {
-    if (why) VK_LOG("window disabled, continuing headless: %s\n", why);
+    if (why) { VK_LOG("window disabled, continuing headless: %s\n", why); VK_WHY("the game's window could not be shown (%s)", why); }
     if (s_vk.device && pvkDeviceWaitIdle) {
         vk_device_idle();
         for (u32 i = 0; i < 8; i++)
@@ -2498,6 +2520,7 @@ static void vk_window_open(const char* title)
     if (!vk_env_on("PS3RECOMP_VK_WINDOW")) return;
     if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) {
         VK_LOG("window disabled, continuing headless: SDL video init failed: %s\n", SDL_GetError());
+        VK_WHY("no screen to show the game on was found (%s)", SDL_GetError());
         return;
     }
     /* Resizable and maximizable; F11 or Alt+Enter switches to borderless fullscreen and back. The frame keeps its
@@ -7198,7 +7221,7 @@ static int vk_init_all(u32 width, u32 height, const char* title)
         ci.ppEnabledExtensionNames = NULL;
         ir = pvkCreateInstance(&ci, NULL, &s_vk.instance);
     }
-    if (ir != VK_SUCCESS) { VK_LOG("vkCreateInstance failed (VkResult %d)\n", (int)ir); return -1; }
+    if (ir != VK_SUCCESS) { VK_LOG("vkCreateInstance failed (VkResult %d)\n", (int)ir); VK_WHY("Vulkan is there but did not start (vkCreateInstance, code %d)", (int)ir); return -1; }
     if (vk_load_instance_functions()) return -1;
     if (s_vk.windowed) {
         if (vk_load_wsi_instance_functions()) {
@@ -7231,6 +7254,10 @@ static int vk_init_all(u32 width, u32 height, const char* title)
     /* User clip planes (rsx_vp_apply_user_clip) write ClipDistance. */
     want.shaderClipDistance = have.shaderClipDistance;
     s_vk.bc_ok = have.textureCompressionBC ? 1 : 0;
+#if !defined(PS3RECOMP_VK_STATIC_ICD)
+    if (vk_fail_test("bc")) { want.textureCompressionBC = VK_FALSE; s_vk.bc_ok = 0; }
+    if (!s_vk.bc_ok) VK_LOG("WARNING: this card cannot read BC (DXT) textures; most of the game's textures will be missing\n");
+#endif
     /* The depth bounds test: a deferred renderer bounds its light pass to
      * the geometry and its sky to the far plane with it. Optional in
      * Vulkan; without it the test stays off, as before. */
@@ -7256,7 +7283,7 @@ static int vk_init_all(u32 width, u32 height, const char* title)
         s_inp.dev_ok = s_inp.want && pvkCreateDevice(s_vk.phys, &dci, NULL, &s_vk.device) == VK_SUCCESS;
         if (!s_inp.dev_ok) { VK_LOG("in place: the device does not import host memory, off\n"); dci.enabledExtensionCount = s_vk.windowed ? 1u : 0u; }
     }
-    if (!s_inp.dev_ok) VK_CHECK(pvkCreateDevice(s_vk.phys, &dci, NULL, &s_vk.device), "vkCreateDevice");
+    if (!s_inp.dev_ok) VK_CHECK(vk_fail_test("device") ? VK_ERROR_INITIALIZATION_FAILED : pvkCreateDevice(s_vk.phys, &dci, NULL, &s_vk.device), "vkCreateDevice");
     if (vk_load_device_functions()) return -1;
     if (s_inp.dev_ok) {
         s_inp.hostptr = (PFN_vkGetMemoryHostPointerPropertiesEXT)pvkGetDeviceProcAddr(s_vk.device, "vkGetMemoryHostPointerPropertiesEXT");
@@ -7290,7 +7317,7 @@ static int vk_init_all(u32 width, u32 height, const char* title)
     s_vk.present_fence = s_vk.present_fences[0];
     VK_CHECK(pvkCreateFence(s_vk.device, &fci, NULL, &s_vk.window_fence), "vkCreateFence");
 
-    if (vk_pick_depth_format()) return -1;
+    if (vk_pick_depth_format()) { VK_WHY("the graphics card offers no depth format the game can use"); return -1; }
     if (vk_create_image(&s_vk.color, VK_FORMAT_R8G8B8A8_UNORM, s_vk.width, s_vk.height,
                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) return -1;
@@ -7323,9 +7350,12 @@ static int vk_init_all(u32 width, u32 height, const char* title)
     if (vk_submit_and_wait()) return -1;
 
     if (s_vk.windowed) {
+#ifdef _WIN32
+        if (IsIconic(s_vk.window)) ShowWindow(s_vk.window, SW_RESTORE);   /* started minimized: there is no area to make a swapchain for */
+#endif
         VkSemaphoreCreateInfo semi = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
         if (pvkCreateSemaphore(s_vk.device, &semi, NULL, &s_vk.sem_acquire) != VK_SUCCESS ||
-            vk_create_swapchain())
+            vk_fail_test("swapchain") || vk_create_swapchain())
             vk_window_drop("the swapchain could not be created");
     }
     return 0;
@@ -7364,6 +7394,16 @@ int rsx_vulkan_backend_init(u32 width, u32 height, const char* title)
            s_vk.width, s_vk.height, (int)s_vk.depth_format, title ? title : "");
     return 0;
 }
+
+#if !defined(PS3RECOMP_VK_STATIC_ICD)
+/* After the start: NULL when all is well (or no window was asked for and the offscreen renderer runs), else the reason. */
+const char* rsx_vulkan_backend_why(int init_ok)
+{
+    const int ok = init_ok && (s_vk.windowed || !vk_env_on("PS3RECOMP_VK_WINDOW"));
+    s_vk_started = 1;
+    return ok ? NULL : s_vk_why[0] ? s_vk_why : "the graphics driver gave no reason";
+}
+#endif
 
 static double vk_hold_now(void)
 {

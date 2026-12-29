@@ -405,21 +405,59 @@ static IAudioRenderClient*  s_wasapi_render = NULL;
 static HANDLE               s_wasapi_event  = NULL;
 static UINT32               s_wasapi_buf_frames = 0;
 
-static int audio_backend_init(void)
+#ifdef PS3_AUDIO_LOSE_TEST
+/* Test build only: PS3_AUDIO_LOSE="s1,s2,...": the device counts as lost s1, s2, ...
+ * seconds after the first call; PS3_AUDIO_LOSE_FAILS=n: after each loss, and at the
+ * start with PS3_AUDIO_LOSE_START=1, the next n opens find no device. */
+static volatile LONG s_test_fails;
+static int wasapi_test_no_device(void)
+{
+    static volatile LONG first = 1;
+    if (InterlockedExchange(&first, 0) && getenv("PS3_AUDIO_LOSE_START")) { const char* e = getenv("PS3_AUDIO_LOSE_FAILS"); s_test_fails = e ? atoi(e) : 1; }
+    if (s_test_fails > 0) { InterlockedDecrement(&s_test_fails); fprintf(stderr, "[audio-test] open: no device%c", 10); return 1; }
+    return 0;
+}
+static int wasapi_test_lost(void)
+{
+    static ULONGLONG t0; static const char* at; static int init;
+    if (!init) { init = 1; t0 = GetTickCount64(); at = getenv("PS3_AUDIO_LOSE"); }
+    if (!at || !*at || GetTickCount64() - t0 < (ULONGLONG)atoi(at) * 1000) return 0;
+    at = strchr(at, ','); if (at) at++;
+    { const char* e = getenv("PS3_AUDIO_LOSE_FAILS"); InterlockedExchange(&s_test_fails, e ? atoi(e) : 0); }
+    fprintf(stderr, "[audio-test] device lost%c", 10);
+    return 1;
+}
+#endif
+
+/* One opened output. The game's start fills it on its own thread; after a loss a
+ * helper thread fills a new one, which the mixing thread then takes over. */
+typedef struct { IAudioClient* client; IAudioRenderClient* render; HANDLE event; UINT32 frames; } WasapiOut;
+
+static void wasapi_close(WasapiOut* o)
+{
+    if (o->client) o->client->lpVtbl->Stop(o->client);
+    if (o->render) o->render->lpVtbl->Release(o->render);
+    if (o->client) o->client->lpVtbl->Release(o->client);
+    if (o->event) CloseHandle(o->event);
+    memset(o, 0, sizeof *o);
+}
+
+/* Opens the default output (COM is up on this thread). quiet: no message when it fails (tried again and
+ * again). full: the buffer starts full of silence, so that a mixing thread which
+ * is already running goes on at the device's pace instead of filling it in a burst. */
+static int wasapi_open(WasapiOut* o, int quiet, int full)
 {
     HRESULT hr;
-
-    hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    if (FAILED(hr) && hr != S_FALSE && hr != RPC_E_CHANGED_MODE) {
-        printf("[cellAudio] CoInitializeEx failed: 0x%08lX\n", hr);
-        return -1;
-    }
+    memset(o, 0, sizeof *o);
+#ifdef PS3_AUDIO_LOSE_TEST
+    if (wasapi_test_no_device()) return -1;
+#endif
 
     IMMDeviceEnumerator* enumerator = NULL;
     hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
                           &IID_IMMDeviceEnumerator, (void**)&enumerator);
     if (FAILED(hr)) {
-        printf("[cellAudio] Failed to create device enumerator: 0x%08lX\n", hr);
+        if (!quiet) printf("[cellAudio] Failed to create device enumerator: 0x%08lX\n", hr);
         return -1;
     }
 
@@ -428,15 +466,15 @@ static int audio_backend_init(void)
                                                       eConsole, &device);
     enumerator->lpVtbl->Release(enumerator);
     if (FAILED(hr)) {
-        printf("[cellAudio] Failed to get default audio endpoint: 0x%08lX\n", hr);
+        if (!quiet) printf("[cellAudio] Failed to get default audio endpoint: 0x%08lX\n", hr);
         return -1;
     }
 
     hr = device->lpVtbl->Activate(device, &IID_IAudioClient, CLSCTX_ALL,
-                                   NULL, (void**)&s_wasapi_client);
+                                   NULL, (void**)&o->client);
     device->lpVtbl->Release(device);
     if (FAILED(hr)) {
-        printf("[cellAudio] Failed to activate audio client: 0x%08lX\n", hr);
+        if (!quiet) printf("[cellAudio] Failed to activate audio client: 0x%08lX\n", hr);
         return -1;
     }
 
@@ -456,7 +494,7 @@ static int audio_backend_init(void)
     REFERENCE_TIME buf_duration = 600000; /* 60 ms in 100 ns units */
     { const char* e = getenv("PS3_AUDIO_BUF_MS"); const int ms = e ? atoi(e) : 0;
       if (ms >= 10 && ms <= 500) buf_duration = (REFERENCE_TIME)ms * 10000; }
-    s_wasapi_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    o->event = CreateEventW(NULL, FALSE, FALSE, NULL);
 
     /* Shared mode only takes the device's own mix format unless the stream
      * asks the audio engine to convert: on a device not running 48 kHz stereo
@@ -469,64 +507,137 @@ static int audio_backend_init(void)
 #define AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY 0x08000000
 #endif
     const DWORD convert = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-    hr = s_wasapi_client->lpVtbl->Initialize(
-        s_wasapi_client,
+    hr = o->client->lpVtbl->Initialize(
+        o->client,
         AUDCLNT_SHAREMODE_SHARED,
         AUDCLNT_STREAMFLAGS_EVENTCALLBACK | convert,
         buf_duration, 0, &wfx, NULL);
 
     if (FAILED(hr)) {
         /* Fallback: try without event callback */
-        hr = s_wasapi_client->lpVtbl->Initialize(
-            s_wasapi_client,
+        hr = o->client->lpVtbl->Initialize(
+            o->client,
             AUDCLNT_SHAREMODE_SHARED,
             convert, buf_duration, 0, &wfx, NULL);
         if (FAILED(hr)) {
-            printf("[cellAudio] WASAPI Initialize failed: 0x%08lX\n", hr);
-            s_wasapi_client->lpVtbl->Release(s_wasapi_client);
-            s_wasapi_client = NULL;
-            CloseHandle(s_wasapi_event);
-            s_wasapi_event = NULL;
+            if (!quiet) printf("[cellAudio] WASAPI Initialize failed: 0x%08lX\n", hr);
+            o->client->lpVtbl->Release(o->client);
+            o->client = NULL;
+            CloseHandle(o->event);
+            o->event = NULL;
             return -1;
         }
-        CloseHandle(s_wasapi_event);
-        s_wasapi_event = NULL;
+        CloseHandle(o->event);
+        o->event = NULL;
     } else {
-        s_wasapi_client->lpVtbl->SetEventHandle(s_wasapi_client, s_wasapi_event);
+        o->client->lpVtbl->SetEventHandle(o->client, o->event);
     }
 
-    s_wasapi_client->lpVtbl->GetBufferSize(s_wasapi_client, &s_wasapi_buf_frames);
+    o->client->lpVtbl->GetBufferSize(o->client, &o->frames);
 
-    hr = s_wasapi_client->lpVtbl->GetService(
-        s_wasapi_client, &IID_IAudioRenderClient, (void**)&s_wasapi_render);
+    hr = o->client->lpVtbl->GetService(
+        o->client, &IID_IAudioRenderClient, (void**)&o->render);
     if (FAILED(hr)) {
-        printf("[cellAudio] Failed to get render client: 0x%08lX\n", hr);
-        s_wasapi_client->lpVtbl->Release(s_wasapi_client);
-        s_wasapi_client = NULL;
+        if (!quiet) printf("[cellAudio] Failed to get render client: 0x%08lX\n", hr);
+        o->render = NULL;
+        wasapi_close(o);
         return -1;
     }
 
-    s_wasapi_client->lpVtbl->Start(s_wasapi_client);
+    if (full) {
+        BYTE* buf = NULL;
+        if (SUCCEEDED(o->render->lpVtbl->GetBuffer(o->render, o->frames, &buf)))
+            o->render->lpVtbl->ReleaseBuffer(o->render, o->frames, AUDCLNT_BUFFERFLAGS_SILENT);
+    }
+    hr = o->client->lpVtbl->Start(o->client);
+    if (full && FAILED(hr)) { wasapi_close(o); return -1; }   /* gone again already: the next try */
     return 0;
+}
+
+/* The device went away (unplugged, switched off, its format changed) or there was
+ * none at the start: a helper thread looks for the default output once a second
+ * until there is one. The mixing thread never waits for it: it paces on the clock
+ * as long as there is no device, so the game's side sees no difference, and takes
+ * the new one over in audio_backend_room. The helper also lets go of the old one.
+ * PS3_AUDIO_REOPEN=0: off, silent until the next start, as before. */
+enum { REOPEN_TRYING, REOPEN_READY, REOPEN_DROPPED };
+typedef struct { volatile LONG state; WasapiOut old, out; } WasapiReopen;
+static WasapiReopen* s_wasapi_reopen;   /* mixing thread; cellAudioInit/Quit only while that one is not running */
+static int s_wasapi_reopen_off;         /* mixing thread: no helper to be had, stay on the clock */
+
+static unsigned __stdcall wasapi_reopen_thread(void* arg)
+{
+    WasapiReopen* r = (WasapiReopen*)arg;
+    ps3_thread_name("audio reopen");
+    const HRESULT com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    wasapi_close(&r->old);
+    while (r->state == REOPEN_TRYING) {
+        static volatile LONG64 last;   /* two tries are a second apart, also when a new device is lost at once */
+        if (last && (LONG64)GetTickCount64() - last < 1000) { Sleep(100); continue; }
+        InterlockedExchange64(&last, (LONG64)GetTickCount64());
+        if (wasapi_open(&r->out, 1, 1) == 0) {
+            /* Taken over: COM stays up on purpose, as after the first open. */
+            if (InterlockedCompareExchange(&r->state, REOPEN_READY, REOPEN_TRYING) == REOPEN_TRYING) return 0;
+            break;
+        }
+    }
+    /* cellAudioQuit came first: nobody else holds r any more */
+    wasapi_close(&r->out);
+    free(r);
+    if (SUCCEEDED(com)) CoUninitialize();
+    return 0;
+}
+
+static void wasapi_reopen_start(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("PS3_AUDIO_REOPEN"); on = !(e && *e == '0'); }
+    WasapiReopen* r = on && !s_wasapi_reopen_off ? (WasapiReopen*)calloc(1, sizeof *r) : NULL;
+    if (!r) { s_wasapi_reopen_off = 1; return; }
+    r->old.client = s_wasapi_client; r->old.render = s_wasapi_render; r->old.event = s_wasapi_event;
+    HANDLE t = (HANDLE)_beginthreadex(NULL, 0, wasapi_reopen_thread, r, 0, NULL);
+    if (!t) { free(r); s_wasapi_reopen_off = 1; return; }
+    CloseHandle(t);
+    s_wasapi_client = NULL; s_wasapi_render = NULL; s_wasapi_event = NULL;
+    s_wasapi_reopen = r;
+}
+
+/* 1: the new device is in place */
+static int wasapi_reopen_take(void)
+{
+    WasapiReopen* r = s_wasapi_reopen;
+    if (InterlockedCompareExchange(&r->state, REOPEN_READY, REOPEN_READY) != REOPEN_READY) return 0;
+    s_wasapi_client = r->out.client; s_wasapi_render = r->out.render;
+    s_wasapi_event = r->out.event; s_wasapi_buf_frames = r->out.frames;
+    s_wasapi_reopen = NULL;
+    free(r);
+    { static int _n = 0; if (PS3_LOG_FIRST(_n, 16))
+        fprintf(stderr, "[cellAudio] sound output open again%c", 10); }
+    return 1;
+}
+
+static int audio_backend_init(void)
+{
+    WasapiOut o;
+    int rc = -1;
+    const HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
+        printf("[cellAudio] CoInitializeEx failed: 0x%08lX\n", hr);
+        memset(&o, 0, sizeof o);
+    } else rc = wasapi_open(&o, 0, 0);
+    s_wasapi_client = o.client; s_wasapi_render = o.render; s_wasapi_event = o.event; s_wasapi_buf_frames = o.frames;
+    s_wasapi_reopen_off = 0;
+    return rc;
 }
 
 static void audio_backend_shutdown(void)
 {
-    if (s_wasapi_client) {
-        s_wasapi_client->lpVtbl->Stop(s_wasapi_client);
-    }
-    if (s_wasapi_render) {
-        s_wasapi_render->lpVtbl->Release(s_wasapi_render);
-        s_wasapi_render = NULL;
-    }
-    if (s_wasapi_client) {
-        s_wasapi_client->lpVtbl->Release(s_wasapi_client);
-        s_wasapi_client = NULL;
-    }
-    if (s_wasapi_event) {
-        CloseHandle(s_wasapi_event);
-        s_wasapi_event = NULL;
-    }
+    WasapiReopen* r = s_wasapi_reopen;
+    s_wasapi_reopen = NULL;
+    if (r && InterlockedExchange(&r->state, REOPEN_DROPPED) == REOPEN_READY) { wasapi_close(&r->out); free(r); }
+    WasapiOut o = { s_wasapi_client, s_wasapi_render, s_wasapi_event, 0 };
+    wasapi_close(&o);
+    s_wasapi_client = NULL; s_wasapi_render = NULL; s_wasapi_event = NULL;
 }
 
 static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
@@ -561,14 +672,21 @@ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
 /* Frames the device can take right now; -1 with no device open. */
 static int audio_backend_room(void)
 {
-    if (!s_wasapi_client) return -1;
+    if (!s_wasapi_client && !(s_wasapi_reopen && wasapi_reopen_take())) {
+        if (!s_wasapi_reopen && !s_wasapi_reopen_off) wasapi_reopen_start();
+        return -1;
+    }
     UINT32 padding = 0;
-    const HRESULT hr = s_wasapi_client->lpVtbl->GetCurrentPadding(s_wasapi_client, &padding);
+    HRESULT hr = s_wasapi_client->lpVtbl->GetCurrentPadding(s_wasapi_client, &padding);
+#ifdef PS3_AUDIO_LOSE_TEST
+    if (wasapi_test_lost()) hr = AUDCLNT_E_DEVICE_INVALIDATED;
+#endif
     if (FAILED(hr)) {
         /* Device gone (AUDCLNT_E_DEVICE_INVALIDATED on a default-device
          * change, sleep, ...): pace on the clock rather than spin. */
         static int _n = 0; if (PS3_LOG_FIRST(_n, 4))
             fprintf(stderr, "[cellAudio] GetCurrentPadding failed 0x%08lX -- clock pacing%c", (unsigned long)hr, 10);
+        if (!s_wasapi_reopen_off) wasapi_reopen_start();
         return -1;
     }
     return (int)(s_wasapi_buf_frames - padding);
