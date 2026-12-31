@@ -607,14 +607,41 @@ static void pad_shutdown_backend(void)
  *   DualSense BT  0x31 (78 bytes)     the same, one byte later (2..11)
  *   DualSense BT  0x01 (simple mode)  LX LY RX RY B0 B1 B2 L2 R2 at 1..9
  *   DualShock 4 USB 0x01 / BT 0x11    LX LY RX RY B0 B1 B2 L2 R2 at 1.. / 3..
+ *   DualShock 4 BT 0x01 (simple mode) as the DualSense's simple mode
+ * USB or Bluetooth is told by the longest input report Windows says the device
+ * has (HidP_GetCaps): 64 bytes on USB; on Bluetooth 78 (DualSense) or 547
+ * (DualShock 4). A ReadFile with a smaller buffer than that fails, so the
+ * buffer is made to that length. The report number alone does not tell: 0x01
+ * is the full report on USB and the simple one on Bluetooth, and the simple
+ * one can arrive padded with zeros to the longest length.
  * B0: hat (0 = up, clockwise, 8 = none) | square 0x10 cross 0x20 circle 0x40
  * triangle 0x80; B1: L1 R1 L2 R2 create/share options L3 R3; B2: PS, touchpad.
  * PAD_DUALSENSE=0 turns it off.
+ *
+ * On Bluetooth both controllers start with the simple report, which has no
+ * motion, and go over to the full one when a program asks for certain feature
+ * reports (DualShock 4: 0x02, as Linux and RPCS3 do; DualSense: 0x09, as SDL
+ * does). A thread of its own asks, through its own handle, so a slow answer
+ * never holds up the buttons. A controller that was just switched on can
+ * answer "busy" (error 170), so it is asked half a second after its first
+ * simple report and again, at growing intervals, for as long as the simple
+ * reports go on; from the start again when it comes back after a silence or
+ * falls back to simple reports. The controller stays in full mode until it is
+ * switched off, for other programs too. HS_PAD_BT_MOTION=0: never ask (no
+ * motion on Bluetooth).
  * -----------------------------------------------------------------------*/
 #include <setupapi.h>
 
 typedef struct { ULONG Size; USHORT VendorID, ProductID, VersionNumber; } pad_hidd_attributes;
 typedef BOOLEAN (__stdcall *pad_hidd_getattr_fn)(HANDLE, pad_hidd_attributes*);
+typedef struct { USHORT Usage, UsagePage, InputReportByteLength, OutputReportByteLength, FeatureReportByteLength,
+                 Reserved[17], Counts[10]; } pad_hidp_caps;      /* HIDP_CAPS */
+typedef BOOLEAN (__stdcall *pad_hidd_getprep_fn)(HANDLE, void**);
+typedef BOOLEAN (__stdcall *pad_hidd_freeprep_fn)(void*);
+typedef LONG (__stdcall *pad_hidp_getcaps_fn)(void*, pad_hidp_caps*);
+typedef BOOLEAN (__stdcall *pad_hidd_getfeature_fn)(HANDLE, void*, ULONG);
+#define PAD_HIDP_STATUS_SUCCESS 0x00110000L
+#define PAD_DS_USB_REPORT_LEN   64
 typedef HDEVINFO (WINAPI *pad_sdi_getclassdevs_fn)(const GUID*, PCWSTR, HWND, DWORD);
 typedef BOOL (WINAPI *pad_sdi_enumif_fn)(HDEVINFO, PSP_DEVINFO_DATA, const GUID*, DWORD, PSP_DEVICE_INTERFACE_DATA);
 typedef BOOL (WINAPI *pad_sdi_getdetail_fn)(HDEVINFO, PSP_DEVICE_INTERFACE_DATA, PSP_DEVICE_INTERFACE_DETAIL_DATA_W,
@@ -622,6 +649,10 @@ typedef BOOL (WINAPI *pad_sdi_getdetail_fn)(HDEVINFO, PSP_DEVICE_INTERFACE_DATA,
 typedef BOOL (WINAPI *pad_sdi_destroy_fn)(HDEVINFO);
 
 static pad_hidd_getattr_fn     p_hidd_getattr;
+static pad_hidd_getprep_fn     p_hidd_getprep;
+static pad_hidd_freeprep_fn    p_hidd_freeprep;
+static pad_hidp_getcaps_fn     p_hidp_getcaps;
+static pad_hidd_getfeature_fn  p_hidd_getfeature;
 static pad_sdi_getclassdevs_fn p_sdi_getclassdevs;
 static pad_sdi_enumif_fn       p_sdi_enumif;
 static pad_sdi_getdetail_fn    p_sdi_getdetail;
@@ -631,6 +662,13 @@ static SRWLOCK       s_ds_lock = SRWLOCK_INIT;
 static u8            s_ds_report[80];
 static DWORD         s_ds_len;          /* 0: nothing connected */
 static int           s_ds_kind;         /* 1 DualSense, 2 DualShock 4 */
+static int           s_ds_bt;           /* 1 Bluetooth, 0 USB */
+static int           s_ds_short;        /* 1: the reports are the simple Bluetooth ones, without motion */
+static ULONGLONG     s_ds_at;           /* when the newest report came */
+static DWORD         s_ds_feature;      /* longest feature report */
+static LONG          s_ds_episode;      /* +1 each time simple reports begin: connected, back after a silence, fell back */
+static HANDLE        s_ds_ask_ev;       /* auto-reset: they began */
+static volatile LONG s_ds_asks;         /* requests in this episode */
 static int           s_ds_started;
 static wchar_t       s_ds_path[512];    /* device path, for the rumble writer's own handle */
 static HANDLE        s_ds_rumble_ev;    /* auto-reset: new motor levels to send */
@@ -644,7 +682,33 @@ static int pad_ds_is_sony_pad(USHORT vid, USHORT pid)
     return 0;
 }
 
-static HANDLE pad_ds_open(int* kind)
+/* Vendor or product number out of a device path: "vid_054c&pid_0ce6" on USB, "vid&0002054c_pid&0ce6" on Bluetooth. */
+static unsigned pad_ds_path_id(const wchar_t* path, wchar_t first)
+{
+    for (const wchar_t* c = path; *c; c++)
+        if ((c[0] | 32) == first && (c[1] | 32) == L'i' && (c[2] | 32) == L'd' && (c[3] == L'_' || c[3] == L'&'))
+            return (unsigned)(wcstoul(c + 4, NULL, 16) & 0xFFFF);
+    return 0;
+}
+
+/* A Sony pad that Windows lists but does not let us open (another program holds it for itself): said once per device
+ * and error, the search goes on every 2 s. Other devices are refused all the time (keyboards, mice) and are not named. */
+static struct { DWORD err; wchar_t path[512]; } s_ds_refused[4];
+static unsigned s_ds_refused_n;
+static void pad_ds_refused(const wchar_t* path, DWORD err)
+{
+    const unsigned pid = pad_ds_path_id(path, L'p');
+    const int k = pad_ds_is_sony_pad((USHORT)pad_ds_path_id(path, L'v'), (USHORT)pid);
+    if (!k) return;
+    for (unsigned i = 0; i < s_ds_refused_n && i < 4; i++)
+        if (s_ds_refused[i].err == err && !wcsncmp(s_ds_refused[i].path, path, 511)) return;
+    const unsigned at = s_ds_refused_n++ & 3;
+    s_ds_refused[at].err = err; wcsncpy(s_ds_refused[at].path, path, 511); s_ds_refused[at].path[511] = 0;
+    printf("[cellPad] %s (VID 054C PID %04X) is there but cannot be opened: error %lu%s\n", k == 1 ? "DualSense" : "DualShock 4", pid,
+           (unsigned long)err, err == ERROR_SHARING_VIOLATION || err == ERROR_ACCESS_DENIED ? ", another program may hold it" : "");
+}
+
+static HANDLE pad_ds_open(int* kind, unsigned* pid)
 {
     static const GUID hid_guid = { 0x4D1E55B2, 0xF16F, 0x11CF, { 0x88, 0xCB, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30 } };
     HANDLE found = INVALID_HANDLE_VALUE;
@@ -657,43 +721,176 @@ static HANDLE pad_ds_open(int* kind)
         if (!p_sdi_getdetail(set, &ifd, &det.d, sizeof det, NULL, NULL)) continue;
         HANDLE h = CreateFileW(det.d.DevicePath, GENERIC_READ | GENERIC_WRITE,
                                FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-        if (h == INVALID_HANDLE_VALUE) continue;
+        if (h == INVALID_HANDLE_VALUE) { pad_ds_refused(det.d.DevicePath, GetLastError()); continue; }
         pad_hidd_attributes at; at.Size = sizeof at;
         const int k = p_hidd_getattr(h, &at) ? pad_ds_is_sony_pad(at.VendorID, at.ProductID) : 0;
-        if (k) { found = h; *kind = k;
+        if (k) { found = h; *kind = k; *pid = at.ProductID;
+                 AcquireSRWLockExclusive(&s_ds_lock);
                  wcsncpy(s_ds_path, det.d.DevicePath, 511); s_ds_path[511] = 0;
-                 printf("[cellPad] %s found (VID 054C PID %04X)\n", k == 1 ? "DualSense" : "DualShock 4", at.ProductID); }
+                 ReleaseSRWLockExclusive(&s_ds_lock); }
         else CloseHandle(h);
     }
     p_sdi_destroy(set);
     return found;
 }
 
+/* The device's longest input report in bytes, report number included; 0 when Windows does not say. *feature: the
+ * longest feature report. */
+static DWORD pad_ds_input_len(HANDLE h, DWORD* feature)
+{
+    void* prep = NULL; pad_hidp_caps c; DWORD len = 0;
+    *feature = 0;
+    if (!p_hidd_getprep || !p_hidd_freeprep || !p_hidp_getcaps || !p_hidd_getprep(h, &prep)) return 0;
+    memset(&c, 0, sizeof c);
+    if (p_hidp_getcaps(prep, &c) == PAD_HIDP_STATUS_SUCCESS) { len = c.InputReportByteLength; *feature = c.FeatureReportByteLength; }
+    p_hidd_freeprep(prep);
+    return len;
+}
+
+static void pad_ds_found_line(int kind, unsigned pid, DWORD in_len)
+{
+    printf("[cellPad] %s found (VID 054C PID %04X, input report %lu bytes: %s)\n", kind == 1 ? "DualSense" : "DualShock 4", pid,
+           (unsigned long)in_len, !in_len ? "length unknown" : in_len == PAD_DS_USB_REPORT_LEN ? "USB" : "Bluetooth");
+}
+
+/* The Bluetooth lines below can come again and again with a bad connection: 40 of them, then no more. */
+static int pad_ds_may_say(void)
+{
+    static volatile LONG said;
+    const LONG n = InterlockedIncrement(&said);
+    if (n == 41) printf("[cellPad] Bluetooth: no more lines about short and full reports\n");
+    if (n > 41) InterlockedDecrement(&said);
+    return n <= 40;
+}
+
+/* Asking for the full reports, in ms: the first time, the next times (doubled up to the longest; much rarer after two
+ * minutes or so), and how long without a report counts as a silence. A test divides them. */
+#ifndef PAD_DS_ASK_DIV
+#define PAD_DS_ASK_DIV 1
+#endif
+#define PAD_DS_ASK_FIRST   (500 / PAD_DS_ASK_DIV)
+#define PAD_DS_ASK_NEXT    (250 / PAD_DS_ASK_DIV)
+#define PAD_DS_ASK_LONGEST (5000 / PAD_DS_ASK_DIV)
+#define PAD_DS_ASK_RARE    (30000 / PAD_DS_ASK_DIV)
+#define PAD_DS_SILENCE     (2000 / PAD_DS_ASK_DIV)
+
+/* One request through a handle of its own (Windows does one thing at a time per handle, and the reader's is always
+ * waiting in a read). 0 or the Windows error. */
+static DWORD pad_ds_ask_full(const wchar_t* path, int kind, DWORD feature_len)
+{
+    const DWORD len = feature_len > 64 ? feature_len : 64;
+    u8* b = (u8*)calloc(1, len);
+    if (!b) return ERROR_NOT_ENOUGH_MEMORY;
+    DWORD err = 0;
+    HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) err = GetLastError();
+    else {
+        b[0] = kind == 1 ? 0x09 : 0x02;
+        if (!p_hidd_getfeature(h, b, len)) { err = GetLastError(); if (!err) err = ERROR_GEN_FAILURE; }
+        CloseHandle(h);
+    }
+    free(b);
+    return err;
+}
+
+static DWORD WINAPI pad_ds_ask_thread(LPVOID unused)
+{
+    (void)unused;
+    const char* e = getenv("HS_PAD_BT_MOTION");
+    if (e && *e == '0') {
+        WaitForSingleObject(s_ds_ask_ev, INFINITE);
+        printf("[cellPad] Bluetooth: short reports, no motion (HS_PAD_BT_MOTION=0)\n");
+        return 0;
+    }
+    static wchar_t path[512];
+    LONG begun = 0; int failed = 0, granted = 0;
+    DWORD wait = INFINITE, next = PAD_DS_ASK_NEXT;
+    for (;;) {
+        const int began = WaitForSingleObject(s_ds_ask_ev, wait) == WAIT_OBJECT_0;
+        AcquireSRWLockShared(&s_ds_lock);
+        const int want = s_ds_len && s_ds_short && GetTickCount64() - s_ds_at <= PAD_DS_SILENCE;
+        const int kind = s_ds_kind; const DWORD feature = s_ds_feature; const LONG episode = s_ds_episode;
+        memcpy(path, s_ds_path, sizeof path);
+        ReleaseSRWLockShared(&s_ds_lock);
+        if (began) { begun = episode; failed = granted = 0; s_ds_asks = 0; wait = PAD_DS_ASK_FIRST; next = PAD_DS_ASK_NEXT; continue; }
+        if (episode != begun) continue;                         /* they began this moment: the event is set */
+        if (!want) { wait = INFINITE; continue; }               /* full reports, gone or silent: the reader calls again */
+        const LONG asks = InterlockedIncrement(&s_ds_asks);
+        const ULONGLONG t0 = GetTickCount64();
+        const DWORD err = pad_ds_ask_full(path, kind, feature);
+        const unsigned long ms = (unsigned long)(GetTickCount64() - t0);
+        if (err && !failed) {
+            failed = 1;
+            if (pad_ds_may_say()) printf("[cellPad] Bluetooth: short reports, asking for the full ones failed (error %lu, %lu ms): buttons work, "
+                                         "no motion yet, asking again\n", (unsigned long)err, ms);
+        } else if (!err && !granted) {
+            granted = 1;
+            if (pad_ds_may_say()) printf("[cellPad] Bluetooth: short reports, the full ones with motion asked for (request %ld, %lu ms)\n", (long)asks, ms);
+        }
+        wait = asks >= 24 ? PAD_DS_ASK_RARE : next;
+        if (!err && wait < PAD_DS_ASK_FIRST) wait = PAD_DS_ASK_FIRST;        /* granted: time for the change to show */
+        next = next * 2 < PAD_DS_ASK_LONGEST ? next * 2 : PAD_DS_ASK_LONGEST;
+    }
+}
+
 static DWORD WINAPI pad_ds_thread(LPVOID unused)
 {
     (void)unused;
+    static wchar_t bad_path[512];   /* the last connection gave no report at all: this device, this error */
+    DWORD bad_err = 0;
     for (;;) {
-        int kind = 0;
-        HANDLE h = pad_ds_open(&kind);
+        int kind = 0; unsigned pid = 0;
+        HANDLE h = pad_ds_open(&kind, &pid);
         if (h == INVALID_HANDLE_VALUE) { Sleep(2000); continue; }
-        u8 buf[sizeof s_ds_report];
-        DWORD n;
-        int first = 1;
-        while (ReadFile(h, buf, sizeof buf, &n, NULL) && n) {
+        DWORD feature_len;
+        const DWORD in_len = pad_ds_input_len(h, &feature_len);
+        const DWORD cap = !in_len ? 1024 : in_len > sizeof s_ds_report ? in_len : (DWORD)sizeof s_ds_report;
+        u8* buf = (u8*)malloc(cap);
+        if (!buf) { CloseHandle(h); Sleep(2000); continue; }
+        /* A device that fails again and again is tried every second: the log says so once, not once a second. */
+        const int again = bad_path[0] && !wcscmp(bad_path, s_ds_path);
+        if (!again) pad_ds_found_line(kind, pid, in_len);
+        DWORD n, err;
+        int first = 1, full = 0;
+        for (;;) {
+            n = 0;
+            if (!ReadFile(h, buf, cap, &n, NULL)) { err = GetLastError(); break; }
+            if (!n) { err = 0; break; }
             if (first) {
                 first = 0;
+                if (again) pad_ds_found_line(kind, pid, in_len);
                 printf("[cellPad] first report: %lu bytes:", (unsigned long)n);
-                for (int k = 0; k < 12; k++) printf(" %02X", buf[k]);
+                for (DWORD k = 0; k < 12 && k < n; k++) printf(" %02X", buf[k]);
                 printf("\n");
             }
+            /* The first 80 bytes hold everything that is read here. */
+            const DWORD keep = n < sizeof s_ds_report ? n : (DWORD)sizeof s_ds_report;
             AcquireSRWLockExclusive(&s_ds_lock);
-            memcpy(s_ds_report, buf, n); s_ds_len = n; s_ds_kind = kind;
+            memcpy(s_ds_report, buf, keep); s_ds_len = keep; s_ds_kind = kind;
+            const int bt = in_len ? in_len != PAD_DS_USB_REPORT_LEN : n != PAD_DS_USB_REPORT_LEN;
+            s_ds_bt = bt;
+            const ULONGLONG now = GetTickCount64();
+            const int is_short = bt && buf[0] == 0x01, is_full = bt && buf[0] == (kind == 1 ? 0x31 : 0x11);
+            const int begins = is_short && (!s_ds_short || now - s_ds_at > PAD_DS_SILENCE);
+            if (is_short || is_full) s_ds_short = is_short;
+            s_ds_at = now; s_ds_feature = feature_len;
+            if (begins) { s_ds_episode++; if (s_ds_ask_ev) SetEvent(s_ds_ask_ev); }
             ReleaseSRWLockExclusive(&s_ds_lock);
+            if (is_short) full = 0;
+            if (is_full && !full) {
+                full = 1;
+                if (pad_ds_may_say()) printf("[cellPad] Bluetooth: full reports (%02X), with motion (requests: %ld)\n", buf[0], (long)s_ds_asks);
+            }
         }
-        printf("[cellPad] DualSense/DualShock 4 disconnected\n");
+        if (!first || !again || err != bad_err)
+            printf("[cellPad] DualSense/DualShock 4 disconnected: read error %lu %s, input report %lu bytes, buffer %lu\n",
+                   (unsigned long)err, first ? "before any report" : "after reports", (unsigned long)in_len, (unsigned long)cap);
+        if (first) { memcpy(bad_path, s_ds_path, sizeof bad_path); bad_err = err; }
+        else bad_path[0] = 0;
         AcquireSRWLockExclusive(&s_ds_lock);
-        s_ds_len = 0;
+        s_ds_len = 0; s_ds_short = 0;
         ReleaseSRWLockExclusive(&s_ds_lock);
+        free(buf);
         CloseHandle(h);
         Sleep(1000);
     }
@@ -714,7 +911,7 @@ static DWORD WINAPI pad_ds_rumble_thread(LPVOID unused)
         WaitForSingleObject(s_ds_rumble_ev, INFINITE);
         const LONG m = s_ds_motor;
         AcquireSRWLockShared(&s_ds_lock);
-        const int usb = s_ds_len == 64 && s_ds_kind == 1;
+        const int usb = s_ds_len && !s_ds_bt && s_ds_kind == 1;
         ReleaseSRWLockShared(&s_ds_lock);
         if (!usb || m == sent) continue;
         if (h == INVALID_HANDLE_VALUE)
@@ -746,12 +943,21 @@ static void pad_ds_start(void)
     HMODULE hid = LoadLibraryW(L"hid.dll"), sdi = LoadLibraryW(L"setupapi.dll");
     if (!hid || !sdi) return;
     p_hidd_getattr     = (pad_hidd_getattr_fn)(void (*)(void))GetProcAddress(hid, "HidD_GetAttributes");
+    p_hidd_getprep     = (pad_hidd_getprep_fn)(void (*)(void))GetProcAddress(hid, "HidD_GetPreparsedData");
+    p_hidd_freeprep    = (pad_hidd_freeprep_fn)(void (*)(void))GetProcAddress(hid, "HidD_FreePreparsedData");
+    p_hidp_getcaps     = (pad_hidp_getcaps_fn)(void (*)(void))GetProcAddress(hid, "HidP_GetCaps");
+    p_hidd_getfeature  = (pad_hidd_getfeature_fn)(void (*)(void))GetProcAddress(hid, "HidD_GetFeature");
     p_sdi_getclassdevs = (pad_sdi_getclassdevs_fn)(void (*)(void))GetProcAddress(sdi, "SetupDiGetClassDevsW");
     p_sdi_enumif       = (pad_sdi_enumif_fn)(void (*)(void))GetProcAddress(sdi, "SetupDiEnumDeviceInterfaces");
     p_sdi_getdetail    = (pad_sdi_getdetail_fn)(void (*)(void))GetProcAddress(sdi, "SetupDiGetDeviceInterfaceDetailW");
     p_sdi_destroy      = (pad_sdi_destroy_fn)(void (*)(void))GetProcAddress(sdi, "SetupDiDestroyDeviceInfoList");
     if (!p_hidd_getattr || !p_sdi_getclassdevs || !p_sdi_enumif || !p_sdi_getdetail || !p_sdi_destroy) return;
-    HANDLE t = CreateThread(NULL, 0, pad_ds_thread, NULL, 0, NULL);
+    HANDLE t;
+    if (p_hidd_getfeature && (s_ds_ask_ev = CreateEventW(NULL, FALSE, FALSE, NULL)) != NULL) {
+        t = CreateThread(NULL, 0, pad_ds_ask_thread, NULL, 0, NULL);
+        if (t) CloseHandle(t);
+    }
+    t = CreateThread(NULL, 0, pad_ds_thread, NULL, 0, NULL);
     if (t) CloseHandle(t);
     s_ds_rumble_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (s_ds_rumble_ev) { t = CreateThread(NULL, 0, pad_ds_rumble_thread, NULL, 0, NULL); if (t) CloseHandle(t); }
@@ -761,20 +967,20 @@ static void pad_ds_start(void)
 static int pad_poll_dualsense(PadHostState* hs)
 {
     pad_ds_start();
-    u8 r[sizeof s_ds_report]; DWORD n; int kind;
+    u8 r[sizeof s_ds_report]; DWORD n; int kind, bt;
     AcquireSRWLockShared(&s_ds_lock);
-    n = s_ds_len; kind = s_ds_kind;
+    n = s_ds_len; kind = s_ds_kind; bt = s_ds_bt;
     if (n) memcpy(r, s_ds_report, n);
     ReleaseSRWLockShared(&s_ds_lock);
     if (!n) return 0;
 
     /* sticks at s, buttons B0 B1 B2 at b, triggers at t */
     int s, b, t;
-    if (kind == 1 && r[0] == 0x01 && n >= 64)      { s = 1; t = 5; b = 8; }   /* DualSense USB */
-    else if (kind == 1 && r[0] == 0x31 && n >= 12) { s = 2; t = 6; b = 9; }   /* DualSense BT full */
-    else if (r[0] == 0x01 && n >= 10)              { s = 1; b = 5; t = 8; }   /* BT simple, DS4 USB */
-    else if (kind == 2 && r[0] == 0x11 && n >= 12) { s = 3; b = 7; t = 10; }  /* DS4 BT full */
-    else return hs->connected;                                                 /* other report: keep state */
+    if (!bt && kind == 1 && r[0] == 0x01 && n >= 64)     { s = 1; t = 5; b = 8; }   /* DualSense USB */
+    else if (bt && kind == 1 && r[0] == 0x31 && n >= 12) { s = 2; t = 6; b = 9; }   /* DualSense BT full */
+    else if (r[0] == 0x01 && n >= 10)                    { s = 1; b = 5; t = 8; }   /* BT simple, DS4 USB */
+    else if (bt && kind == 2 && r[0] == 0x11 && n >= 12) { s = 3; b = 7; t = 10; }  /* DS4 BT full */
+    else return hs->connected;                                                       /* other report: keep state */
 
     const u8 b0 = r[b], b1 = r[b + 1], b2 = r[b + 2];
     u16 btns = 0;
@@ -807,7 +1013,7 @@ static int pad_poll_dualsense(PadHostState* hs)
     hs->buttons = btns;
     /* Motion: little-endian s16 gyro X Y Z then accel X Y Z, at fixed offsets
      * in the full reports (Linux hid-playstation's layouts); the BT simple
-     * report has none. Converted as RPCS3 converts a DualSense/DS4 to a
+     * report has none, whatever its length (zeros after byte 9 are padding). Converted as RPCS3 converts a DualSense/DS4 to a
      * SIXAXIS: accel / 8192 per g, negated, * 113 + 512 (at rest, flat: Y =
      * 399, as the old fixed values had it); yaw rate / 16 per deg/s, negated,
      * * 123/90 + 512. Heavenly Sword steers Kai's arrows (aftertouch) by tilt.
@@ -816,10 +1022,10 @@ static int pad_poll_dualsense(PadHostState* hs)
         static int motion = -1;
         if (motion < 0) { const char* e = getenv("PAD_DS_MOTION"); motion = !(e && *e == '0'); }
         int g = -1;
-        if (kind == 1 && r[0] == 0x01 && n >= 64)      g = 16;   /* DualSense USB */
-        else if (kind == 1 && r[0] == 0x31 && n >= 35) g = 17;   /* DualSense BT full */
-        else if (kind == 2 && r[0] == 0x01 && n >= 32) g = 14;   /* DS4 USB */
-        else if (kind == 2 && r[0] == 0x11 && n >= 35) g = 16;   /* DS4 BT full */
+        if (!bt && kind == 1 && r[0] == 0x01 && n >= 64)     g = 16;   /* DualSense USB */
+        else if (bt && kind == 1 && r[0] == 0x31 && n >= 35) g = 17;   /* DualSense BT full */
+        else if (!bt && kind == 2 && r[0] == 0x01 && n >= 32) g = 14;  /* DS4 USB */
+        else if (bt && kind == 2 && r[0] == 0x11 && n >= 35) g = 16;   /* DS4 BT full */
         hs->has_motion = motion && g >= 0;
         if (hs->has_motion) {
 #define PAD_S16(o) ((int)(short)(u16)(r[(o)] | (r[(o) + 1] << 8)))
