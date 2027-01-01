@@ -355,6 +355,35 @@ static void pad_init_backend(void) {}
 static void pad_shutdown_backend(void) {}
 #endif
 
+#if PAD_BACKEND_XINPUT || PAD_BACKEND_SDL2
+/* HS_STICK_STRETCH: a diagonal push gets more reach, all of it at a full push, less and less towards the centre; the direction stays and straight
+ * pushes do not change. 0 in hs-env.txt = off. Windows and Linux; a host program's pad (the PS5) is passed on as it is. With it running starts at
+ * about the same share of the push in every direction (84 to 87%; 86 to 98% without), so a stick that stays a little short of round runs too. The amount is
+ * an estimate of the PS3's own pad, which is said to reach further into the corners than a round stick: the curve is the game's (0xB44444, not in
+ * use while playing), by which 0.92 on both axes is a full push at 45 degrees. */
+static int pad_stick_stretch_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("HS_STICK_STRETCH"); on = !(e && *e == '0'); }
+    return on;
+}
+/* x, y: -1..1 with the dead zone already off. */
+static void pad_stick_reach(float* x, float* y)
+{
+    const float l = sqrtf(*x * *x + *y * *y);
+    float a, k, g, c, d;
+    if (l < 0.001f) return;
+    c = fabsf(*x) / l; d = fabsf(*y) / l;
+    a = atan2f(c < d ? c : d, c < d ? d : c);       /* 0 on an axis .. pi/4 on the diagonal */
+    k = a * 0.2090825f;                             /* the curve of 0xB44444, per unit of length */
+    g = 1.0f / sqrtf((c - k) * (c - k) + (d - k) * (d - k));
+    g = 1.0f + (g - 1.0f) * (l < 1.0f ? l : 1.0f);
+    *x *= g; *y *= g;
+    if (*x > 1.0f) *x = 1.0f; else if (*x < -1.0f) *x = -1.0f;
+    if (*y > 1.0f) *y = 1.0f; else if (*y < -1.0f) *y = -1.0f;
+}
+#endif
+
 /* ps3emu/host_io.h: a host program's pad (the PS5 title's), polled with the
  * game's own poll. Only consulted by a build with no backend of its own. */
 #include "ps3emu/host_io.h"
@@ -499,6 +528,26 @@ static u8 pad_xinput_stick_to_u8(short raw, short deadzone)
     return (u8)val;
 }
 
+/* Both axes of one stick. The dead zone is taken off the length of the push, not off each axis: taken off each axis, as up to 0.2.1, it made a
+ * round stick's full diagonal 13% shorter and left a straight push alone. Heavenly Sword then walked at a full diagonal push (measured in 1-1 with
+ * fixed values: she runs from 0.81 straight and from 0.675 on both axes at 45 degrees; such a push came out as 0.61 and is 0.71 now). */
+static void pad_stick_to_u8(short rx, short ry, u8* ox, u8* oy)
+{
+    const float dz = (float)PAD_STICK_DEADZONE / 32767.0f;
+    float x, y, l;
+    if (!rx || !ry) {                               /* along an axis: one number, as ever */
+        *ox = pad_xinput_stick_to_u8(rx, PAD_STICK_DEADZONE); *oy = pad_xinput_stick_to_u8(ry, PAD_STICK_DEADZONE);
+        return;
+    }
+    x = (float)rx / 32767.0f; y = (float)ry / 32767.0f; l = sqrtf(x * x + y * y);
+    if (l <= dz) { *ox = *oy = 128; return; }
+    l = (l - dz) / (1.0f - dz) / l; x *= l; y *= l;
+    if (pad_stick_stretch_on()) pad_stick_reach(&x, &y);
+    if (x > 1.0f) x = 1.0f; else if (x < -1.0f) x = -1.0f;
+    if (y > 1.0f) y = 1.0f; else if (y < -1.0f) y = -1.0f;
+    *ox = (u8)((int)(x * 127.0f) + 128); *oy = (u8)((int)(y * 127.0f) + 128);
+}
+
 /* XInputGetState on a slot with nothing plugged in costs about 140 us (2 us on
  * a connected one), and the backend is polled at least once a frame: three
  * empty slots beside one pad were 0.6 ms of every frame on God of War HD's
@@ -557,10 +606,10 @@ static void pad_poll_xinput(void)
          * 128 (256 - x), NOT 255 - x: the latter turns a centered stick into 127,
          * whose bits (0x7F) alias SELECT+START and can make the guest self-exit.
          * (via sagemono, PR #42) */
-        s_host_state[i].analog_lx = pad_xinput_stick_to_u8(gp->sThumbLX, PAD_STICK_DEADZONE);
-        s_host_state[i].analog_ly = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbLY, PAD_STICK_DEADZONE));
-        s_host_state[i].analog_rx = pad_xinput_stick_to_u8(gp->sThumbRX, PAD_STICK_DEADZONE);
-        s_host_state[i].analog_ry = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbRY, PAD_STICK_DEADZONE));
+        pad_stick_to_u8(gp->sThumbLX, gp->sThumbLY, &s_host_state[i].analog_lx, &s_host_state[i].analog_ly);
+        pad_stick_to_u8(gp->sThumbRX, gp->sThumbRY, &s_host_state[i].analog_rx, &s_host_state[i].analog_ry);
+        s_host_state[i].analog_ly = (u8)(256 - s_host_state[i].analog_ly);
+        s_host_state[i].analog_ry = (u8)(256 - s_host_state[i].analog_ry);
 
         /* Triggers */
         s_host_state[i].trigger_l2 = gp->bLeftTrigger;
@@ -1046,13 +1095,13 @@ static int pad_poll_dualsense(PadHostState* hs)
             }
         }
     }
-    /* The same radial deadzone as the XInput path. A DualSense at rest reports
+    /* The same dead zone as the XInput path. A DualSense at rest reports
      * a few counts off centre (7D 80 84 7E here); passed raw, the title saw the
      * sticks always slightly deflected -- Heavenly Sword never showed its
      * attack / ladder / camera tutorials, which wait for an idle stick. */
-#define PAD_DS_AXIS(v) pad_xinput_stick_to_u8((short)((int)(v) <= 0 ? -32768 : ((int)(v) - 128) * 258), PAD_STICK_DEADZONE)
-    hs->analog_lx = PAD_DS_AXIS(r[s]);     hs->analog_ly = PAD_DS_AXIS(r[s + 1]);
-    hs->analog_rx = PAD_DS_AXIS(r[s + 2]); hs->analog_ry = PAD_DS_AXIS(r[s + 3]);
+#define PAD_DS_AXIS(v) ((short)((int)(v) <= 0 ? -32768 : ((int)(v) - 128) * 258))
+    pad_stick_to_u8(PAD_DS_AXIS(r[s]), PAD_DS_AXIS(r[s + 1]), &hs->analog_lx, &hs->analog_ly);
+    pad_stick_to_u8(PAD_DS_AXIS(r[s + 2]), PAD_DS_AXIS(r[s + 3]), &hs->analog_rx, &hs->analog_ry);
 #undef PAD_DS_AXIS
     hs->trigger_l2 = r[t];    hs->trigger_r2 = r[t + 1];
     hs->press_up       = (btns & CELL_PAD_CTRL_UP)       ? 255 : 0;
@@ -1083,6 +1132,16 @@ static u8 pad_sdl_axis_to_u8(int raw)
     if (val < 0) val = 0;
     if (val > 255) val = 255;
     return (u8)val;
+}
+/* Both axes of one stick. No dead zone here, only HS_STICK_STRETCH. */
+static void pad_sdl_stick_to_u8(int rx, int ry, u8* ox, u8* oy)
+{
+    if (pad_stick_stretch_on() && rx && ry) {
+        float x = (float)rx / 32767.0f, y = (float)ry / 32767.0f;
+        pad_stick_reach(&x, &y);
+        rx = (int)(x * 32767.0f); ry = (int)(y * 32767.0f);
+    }
+    *ox = pad_sdl_axis_to_u8(rx); *oy = pad_sdl_axis_to_u8(ry);
 }
 
 static u8 pad_sdl_trigger_to_u8(int raw)
@@ -1255,10 +1314,10 @@ static void pad_poll_sdl2(void)
         s_host_state[i].buttons = btns;
 
         /* Analog sticks */
-        s_host_state[i].analog_lx = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTX));
-        s_host_state[i].analog_ly = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTY));
-        s_host_state[i].analog_rx = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTX));
-        s_host_state[i].analog_ry = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTY));
+        pad_sdl_stick_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTX), SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTY),
+                            &s_host_state[i].analog_lx, &s_host_state[i].analog_ly);
+        pad_sdl_stick_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTX), SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTY),
+                            &s_host_state[i].analog_rx, &s_host_state[i].analog_ry);
 
         /* Triggers */
         s_host_state[i].trigger_l2 = pad_sdl_trigger_to_u8(lt);
